@@ -177,7 +177,7 @@ DIFAR_DETECTION_UPDATE_INTERVAL_SEC = 0.20
 DIFAR_HIDDEN_DETECTION_UPDATE_INTERVAL_SEC = 1.50
 DIFAR_DETECTION_UPDATE_JITTER_SEC = 0.45
 SOUND_SPEED_MPS = 1500.0
-APP_VERSION = "0.3.5"
+APP_VERSION = "0.3.6"
 GITHUB_OWNER = "DatDerpyWasTaken"
 GITHUB_REPO = "vASW"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -280,12 +280,102 @@ def normalize_model_library(library):
     return library if library in MODEL_LIBRARY_OPTIONS else MODEL_LIBRARY_AUTO
 
 
-def discover_model_titles_from_dirs(paths):
+def model_library_search_roots():
+    # Model folders are given relative to the app. Look next to the script/exe
+    # as well as the current working directory, so the menu still fills when the
+    # program is launched from an IDE, a shortcut, or the built exe in dist/.
+    roots = []
+    candidates = [os.getcwd()]
+    try:
+        candidates.append(os.path.dirname(os.path.abspath(__file__)))
+    except NameError:
+        pass
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.extend([exe_dir, os.path.dirname(exe_dir)])
+    for candidate in candidates:
+        candidate = os.path.normcase(os.path.realpath(candidate))
+        if candidate not in roots:
+            roots.append(candidate)
+    return roots
+
+
+def msfs_community_dirs():
+    """Find MSFS 2020/2024 Community folders (Steam, MS Store, or custom install path)."""
+    appdata = os.environ.get("APPDATA", "")
+    localappdata = os.environ.get("LOCALAPPDATA", "")
+    sim_roots = []
+    if appdata:
+        sim_roots += [
+            os.path.join(appdata, "Microsoft Flight Simulator 2024"),
+            os.path.join(appdata, "Microsoft Flight Simulator"),
+        ]
+    if localappdata:
+        sim_roots += [
+            os.path.join(localappdata, "Packages", "Microsoft.Limitless_8wekyb3d8bbwe", "LocalCache"),
+            os.path.join(localappdata, "Packages", "Microsoft.FlightSimulator_8wekyb3d8bbwe", "LocalCache"),
+        ]
+    found = []
+
+    def add(path):
+        if os.path.isdir(path) and path not in found:
+            found.append(path)
+
+    for sim_root in sim_roots:
+        add(os.path.join(sim_root, "Packages", "Community"))
+        # A custom package location is recorded in UserCfg.opt as
+        # InstalledPackagesPath "D:\\MSFS\\Packages" (Community sits inside it).
+        user_cfg = os.path.join(sim_root, "UserCfg.opt")
+        try:
+            with open(user_cfg, "r", encoding="utf-8", errors="ignore") as cfg:
+                for line in cfg:
+                    if line.strip().lower().startswith("installedpackagespath"):
+                        packages_path = line.split(None, 1)[1].strip().strip('"') if len(line.split(None, 1)) > 1 else ""
+                        if packages_path:
+                            add(os.path.join(packages_path, "Community"))
+        except OSError:
+            pass
+    return found
+
+
+def resolve_model_library_dirs(paths, library=None):
+    resolved = []
+
+    def add(path):
+        real = os.path.normcase(os.path.realpath(path))
+        if os.path.isdir(real) and real not in resolved:
+            resolved.append(real)
+
+    roots = model_library_search_roots()
+    for base_dir in paths:
+        if os.path.isabs(base_dir):
+            add(base_dir)
+            continue
+        for root in roots:
+            add(os.path.join(root, base_dir))
+    if library == MODEL_LIBRARY_SEAFRONT:
+        # Pick up any other Seafront pack dropped beside the app (for example a
+        # newly downloaded "seafront-sightseeing-vessels-...-vX-Y-Z" folder), and
+        # any Seafront packs installed in the MSFS Community folder.
+        for root in roots + msfs_community_dirs():
+            try:
+                names = os.listdir(root)
+            except OSError:
+                continue
+            for name in names:
+                if name.lower().startswith("seafront-"):
+                    add(os.path.join(root, name))
+    # Drop folders nested inside another folder already being scanned.
+    return [
+        path for path in resolved
+        if not any(other != path and path.startswith(other + os.sep) for other in resolved)
+    ]
+
+
+def discover_model_titles_from_dirs(paths, library=None):
     titles = []
     title_re = re.compile(r"^\s*title\s*=\s*(.+?)\s*$", re.IGNORECASE)
-    for base_dir in paths:
-        if not os.path.isdir(base_dir):
-            continue
+    for base_dir in resolve_model_library_dirs(paths, library):
         for root, _, files in os.walk(base_dir):
             cfg_name = next((name for name in files if name.lower() == "sim.cfg"), None)
             if cfg_name is None:
@@ -316,7 +406,7 @@ def discovered_model_titles_for_library(library):
         return sorted(titles)
     if library in model_library_title_cache:
         return model_library_title_cache[library]
-    titles = discover_model_titles_from_dirs(MODEL_LIBRARY_DIRS.get(library, []))
+    titles = discover_model_titles_from_dirs(MODEL_LIBRARY_DIRS.get(library, []), library)
     model_library_title_cache[library] = titles
     return titles
 
@@ -357,10 +447,59 @@ def discover_gaist_civilian_model_titles():
     return sorted(set(titles))
 
 
+# Seafront Sightseeing boats grouped into the existing contact type/class
+# categories. Titles are matched case-insensitively with any "seafront-" prefix
+# removed, so the static/ghost variants (e.g. "cg05GL145") follow their base boat.
+# First matching rule wins; anything unmatched is treated as a civilian vessel.
+SEAFRONT_MODEL_CATEGORY_RULES = [
+    (r"virginiaclass", "Sub-surface", "Unknown"),
+    (r"astute", "Sub-surface", "Astute"),
+    (r"arleighburke", "Surface-Ship", "Arleigh Burke"),
+    (r"ticonderoga", "Surface-Ship", "Ticonderoga"),
+    (r"type45|mil01|hobartclass", "Surface-Ship", "Destroyer"),
+    (r"type23|anzacclass|oliverhazardperry|niteroiclass", "Surface-Ship", "Frigate"),
+    (r"tarawa", "Surface-Ship", "Carrier"),
+    (r"legendclass|amazonasclass|^patrol\d|^lifeboat", "Surface-Ship", "Cutter"),
+    (r"harpersferry|bayclass", "Surface-Ship", "Unknown"),
+    (r"^cr\d|emeraldclass", "Surface-Ship", "Cruise"),
+    (r"^trawler|^fishingboat|^dhow|^cg21(?!\d)", "Surface-Ship", "Fishing"),
+    (r"^tanker|^cg0?(5|9)(?!\d)|^cg(12|14|20)(?!\d)", "Surface-Ship", "Tanker"),
+]
+SEAFRONT_DEFAULT_CATEGORY = ("Surface-Ship", "Civilian")
+_seafront_category_patterns = [
+    (re.compile(pattern, re.IGNORECASE), contact_type, contact_class)
+    for pattern, contact_type, contact_class in SEAFRONT_MODEL_CATEGORY_RULES
+]
+
+
+def seafront_model_category(title):
+    name = str(title or "").strip().lower()
+    if name.startswith("seafront-"):
+        name = name[len("seafront-"):]
+    for pattern, contact_type, contact_class in _seafront_category_patterns:
+        if pattern.search(name):
+            return contact_type, contact_class
+    return SEAFRONT_DEFAULT_CATEGORY
+
+
+def seafront_titles_for_category(internal_type, internal_class):
+    """Seafront titles for a type/class, falling back to the whole type, then everything."""
+    titles = discovered_model_titles_for_library(MODEL_LIBRARY_SEAFRONT)
+    categories = {title: seafront_model_category(title) for title in titles}
+    exact = [title for title in titles if categories[title] == (internal_type, internal_class)]
+    if exact:
+        return exact
+    same_type = [title for title in titles if categories[title][0] == internal_type]
+    return same_type or list(titles)
+
+
 def random_gaist_civilian_model_title(model_library=MODEL_LIBRARY_AUTO):
     global gaist_civilian_model_titles
 
     model_library = normalize_model_library(model_library)
+    if model_library == MODEL_LIBRARY_SEAFRONT:
+        library_titles = seafront_titles_for_category("Surface-Ship", "Civilian")
+        return random.choice(library_titles) if library_titles else ""
     if model_library not in (MODEL_LIBRARY_AUTO, MODEL_LIBRARY_ALL):
         library_titles = discovered_model_titles_for_library(model_library)
         return random.choice(library_titles) if library_titles else ""
@@ -390,6 +529,9 @@ def configured_model_title_for_type(contact_type, contact_class):
         return model_map
     if not isinstance(model_map, dict):
         return ""
+    if contact_type == "Sub-surface" and contact_class in BRITISH_SUBMARINE_CLASS_OPTIONS and not model_map.get(contact_class):
+        # No dedicated British model configured: use the Western (American) sub model.
+        return model_map.get("American") or model_map.get("Unknown") or ""
     return model_map.get(contact_class) or model_map.get("Unknown") or ""
 
 
@@ -404,7 +546,11 @@ def all_configured_model_titles():
         elif isinstance(value, list):
             titles.extend(value)
         elif isinstance(value, dict):
-            titles.extend(value.values())
+            for item in value.values():
+                if isinstance(item, (list, tuple)):
+                    titles.extend(item)
+                else:
+                    titles.append(item)
     titles.extend(discover_gaist_civilian_model_titles())
     titles.extend(discovered_model_titles_for_library(MODEL_LIBRARY_MILTECH))
     titles.extend(discovered_model_titles_for_library(MODEL_LIBRARY_GAIST))
@@ -453,7 +599,17 @@ def model_options_for_contact(internal_type, internal_class, model_library=MODEL
             for title in civilian_titles:
                 if title and title not in options:
                     options.append(title)
-    for title in model_titles_for_library(model_library):
+    if model_library == MODEL_LIBRARY_SEAFRONT:
+        # Boats matching the contact's type/class come first, but every Seafront
+        # title stays selectable (the browser has its own category filters).
+        library_titles = seafront_titles_for_category(internal_type, internal_class)
+        library_titles = list(library_titles) + [
+            title for title in discovered_model_titles_for_library(MODEL_LIBRARY_SEAFRONT)
+            if title not in library_titles
+        ]
+    else:
+        library_titles = model_titles_for_library(model_library)
+    for title in library_titles:
         if title not in options:
             options.append(title)
     return options
@@ -487,7 +643,10 @@ def gaist_model_title_for_contact(contact):
             if not model_title and contact_type == "Surface-Ship":
                 model_title = gaist_model_config.get("default", "")
         if not model_title and contact_type == "Surface-Ship":
-            library_titles = model_titles_for_library(model_library)
+            if model_library == MODEL_LIBRARY_SEAFRONT:
+                library_titles = seafront_titles_for_category(contact_type, contact_class)
+            else:
+                library_titles = model_titles_for_library(model_library)
             model_title = random.choice(library_titles) if library_titles else ""
 
     return resolve_gaist_model_title(model_title)
@@ -1852,9 +2011,12 @@ STATE_GAME = "game"
 state = STATE_MENU
 
 REAL_SUBMARINE_CLASS_OPTIONS = ["Kilo", "Akula", "Delta", "Borei", "Yasen"]
+BRITISH_SUBMARINE_CLASS_OPTIONS = ["Astute", "Vanguard", "Trafalgar"]
+# Older saves used generic "American"/"Russian" classes; map them to a real boat.
+LEGACY_SUBMARINE_CLASS_ALIASES = {"American": "Astute", "Russian": "Akula"}
 
 internal_contact_type_list = {
-    "Sub-surface": ["Random"] + REAL_SUBMARINE_CLASS_OPTIONS + ["American", "Russian", "Illegal", "Submerged", "Unknown"],
+    "Sub-surface": ["Random"] + REAL_SUBMARINE_CLASS_OPTIONS + BRITISH_SUBMARINE_CLASS_OPTIONS + ["Illegal", "Submerged", "Unknown"],
     "Surface-Ship": [
         "Destroyer", "Frigate", "Carrier", "Civilian", "Cruise", "Fishing", "Hospital", "Cutter",
         "Tanker", "Triton", "Adelaide", "Juan Carlos", "Arleigh Burke", "Independence",
@@ -2542,19 +2704,6 @@ class ContactDefineRow:
             self.row_panel
         )
 
-        truth_y += LABEL_H + GAP + INPUT_H + SECTION_GAP
-        self.model_library_label = pygame_gui.elements.UITextBox(
-            html_text="Library",
-            relative_rect=pygame.Rect((X2, truth_y), (WIDTH, LABEL_H)),
-            manager=manager,
-            container=self.row_panel
-        )
-        self.model_library_dropdown = make_contact_row_dropdown(
-            MODEL_LIBRARY_OPTIONS,
-            MODEL_LIBRARY_AUTO,
-            (X2, truth_y + LABEL_H + GAP),
-            self.row_panel
-        )
 
         truth_y += LABEL_H + GAP + INPUT_H + SECTION_GAP
         self.model_label = pygame_gui.elements.UITextBox(
@@ -2577,10 +2726,11 @@ class ContactDefineRow:
             manager=manager,
             container=self.row_panel
         )
+        self.team_dropdown_pos = (X2, truth_y + LABEL_H + GAP)
         self.team_dropdown = make_contact_row_dropdown(
             CONTACT_TEAM_OPTIONS,
             self.team_entered,
-            (X2, truth_y + LABEL_H + GAP),
+            self.team_dropdown_pos,
             self.row_panel
         )
 
@@ -2659,26 +2809,13 @@ class ContactDefineRow:
         self.team_dropdown = make_contact_row_dropdown(
             CONTACT_TEAM_OPTIONS,
             team,
-            (220, 349),
+            self.team_dropdown_pos,
             self.row_panel
         )
         self.update_route_visibility()
 
-    def refresh_model_library_dropdown(self):
-        self.model_library_label.set_text(
-            '<font color="#99C979">Library</font>' if self.selected_model_library != MODEL_LIBRARY_AUTO else "Library"
-        )
-        self.model_library_dropdown.kill()
-        self.model_library_dropdown = make_contact_row_dropdown(
-            MODEL_LIBRARY_OPTIONS,
-            self.selected_model_library,
-            (220, 193),
-            self.row_panel
-        )
-
     def set_model_library(self, model_library, selected_model=None, full_model_options=True):
         self.selected_model_library = normalize_model_library(model_library)
-        self.refresh_model_library_dropdown()
         self.refresh_model_dropdown(self.selected_model if selected_model is None else selected_model, full_options=full_model_options)
 
     def refresh_model_dropdown(self, selected_model=None, full_options=True):
@@ -2718,6 +2855,8 @@ class ContactDefineRow:
             internal_type = "Sub-surface"
 
         class_options = internal_contact_type_list[internal_type]
+        if internal_type == "Sub-surface":
+            internal_class = LEGACY_SUBMARINE_CLASS_ALIASES.get(internal_class, internal_class)
         if internal_class not in class_options:
             internal_class = class_options[0]
 
@@ -3817,6 +3956,7 @@ def define_contact_from_row(row, override_duplicate=False, prompt_duplicate=True
     row.shadow_target_entered = row.shadow_target_textbox.get_text().strip()
     new_contact.shadow_target_name = row.shadow_target_entered
     new_contact.shadow_distance_nm = 5.0
+    apply_player_team_identity(new_contact)
     if row.is_route_enabled() and row.route_text_entered:
         assign_ship_route_from_text(new_contact, row.route_text_entered)
 
@@ -5870,14 +6010,14 @@ contact_possible_type_list = {
     "Biological": ["Whale", "Dolphin", "Krill"],
     "Air": ["Aircraft", "Helicopter", "Unknown"],
     "Land": ["Fixed Site", "Vehicle", "Unknown"],
-    "Submarine": ["Kilo", "Akula", "Delta", "Borei", "Yasen"],
+    "Submarine": ["Kilo", "Akula", "Delta", "Borei", "Yasen", "Astute", "Vanguard", "Trafalgar"],
     "Surface-Ship": ["Destroyer", "Frigate", "Carrier", "Civilian", "Unknown"],
     "Unknown": ["Unknown"]
 }
 spectrogram_marker_type_list = ["Marks Off", "Submarine", "Mil Surface", "Civ Surface", "Biological"]
 spectrogram_marker_class_list = {
     "Marks Off": ["None"],
-    "Submarine": ["Kilo", "Akula", "Delta IV", "Borei", "Yasen", "Emitter"],
+    "Submarine": ["Kilo", "Akula", "Delta IV", "Borei", "Yasen", "Astute", "Vanguard", "Trafalgar", "Emitter"],
     "Mil Surface": ["Destroyer", "Frigate", "Carrier", "Warship"],
     "Civ Surface": ["Fishing", "Yacht", "Tug", "Ferry", "Tanker", "Cargo"],
     "Biological": ["Whale", "Dolphin", "Krill"]
@@ -5888,6 +6028,9 @@ spectrogram_marker_frequencies = {
     ("Submarine", "Delta IV"): [500, 2000, 2800],
     ("Submarine", "Borei"): [300, 1500, 2500],
     ("Submarine", "Yasen"): [500, 1700, 3000],
+    ("Submarine", "Astute"): [420, 1650, 3200],
+    ("Submarine", "Vanguard"): [280, 1250, 2300],
+    ("Submarine", "Trafalgar"): [380, 1450, 2700],
     ("Submarine", "Emitter"): [500, 1000, 1500],
     ("Mil Surface", "Destroyer"): [120, 245, 980, 1850, 2400],
     ("Mil Surface", "Frigate"): [105, 215, 820, 1650, 2400],
@@ -6428,6 +6571,25 @@ def reset_contact_classification(contact):
     contact.classification_type = "Unknown"
     contact.classification_class = "Unknown"
     contact.identity_status = "P"
+
+
+def apply_player_team_identity(contact):
+    """Contacts on the player's own team spawn already identified as friendly.
+
+    Without this, a BLUFOR ship spawned for a BLUFOR player showed up as an
+    unknown/pending track. Operator classifications are left untouched.
+    """
+    team = str(getattr(contact, "team", "") or "").upper()
+    if not team or team != str(MULTIPLAYER_TEAM or "").upper():
+        return
+    if getattr(contact, "operator_classified", False):
+        return
+    if getattr(contact, "identity_status", "P") not in ("P", "U"):
+        return
+    contact.classification_type = getattr(contact, "internal_type", "") or "Unknown"
+    contact.classification_class = getattr(contact, "internal_class", "") or "Unknown"
+    contact.identity_status = "F"
+    contact.operator_classified = True
 
 
 def mark_contact_detected_unknown(contact):
@@ -7836,7 +7998,10 @@ class SpectrogramSlot:
         "Akula": [freq_to_x(350),freq_to_x(1500),freq_to_x(2500)],
         "Delta": [freq_to_x(500),freq_to_x(2000),freq_to_x(2800)],
         "Borei": [freq_to_x(300),freq_to_x(1500),freq_to_x(2500)],
-        "Yasen": [freq_to_x(500),freq_to_x(1700),freq_to_x(3000)]
+        "Yasen": [freq_to_x(500),freq_to_x(1700),freq_to_x(3000)],
+        "Astute": [freq_to_x(420),freq_to_x(1650),freq_to_x(3200)],
+        "Vanguard": [freq_to_x(280),freq_to_x(1250),freq_to_x(2300)],
+        "Trafalgar": [freq_to_x(380),freq_to_x(1450),freq_to_x(2700)]
         }
     def disable_slot_ui(self):
         # Showing/hiding pygame_gui elements is relatively expensive. Only apply
@@ -9036,6 +9201,9 @@ BLADE_COUNT_BY_PROFILE = {
     "Delta IV": 7,
     "Borei": 7,
     "Yasen": 7,
+    "Astute": 9,
+    "Vanguard": 9,
+    "Trafalgar": 7,
     "Emitter": 4,
 }
 
@@ -9894,6 +10062,69 @@ class YasenSubmarine(Contact):
         apply_blade_count_metadata(self, "Yasen")
 # mathsy variables for acoustic formulas
 
+class AstuteSubmarine(Contact):
+    # RN Astute-class SSN: pump-jet propulsor, rafted machinery. Quietest profile in the sim.
+    def __init__(self, name, contact_lat, contact_long, speed, depth, bearing):
+        super().__init__("Astute", [], contact_lat, contact_long, speed, depth, bearing)
+        self.prop_noise = 420
+        self.pump_noise = 1650
+        self.cav_noise = 3200
+        self.prop_noise_db = 88
+        self.pump_noise_db = 78
+        self.cav_noise_db = 84
+        self.source_noise = 98
+        self.cav_speed = 16
+
+        self.tones = [
+            Tone(freq=self.prop_noise, db=self.prop_noise_db, label="Pump-jet", harmonics=2, harmonic_drop=8),
+            Tone(freq=self.pump_noise, db=self.pump_noise_db, label="Pump", harmonics=2, harmonic_drop=4),
+            Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
+        ]
+        apply_blade_count_metadata(self, "Astute")
+
+
+class VanguardSubmarine(Contact):
+    # RN Vanguard-class SSBN: large pump-jet boat, low-frequency machinery, patrols slow.
+    def __init__(self, name, contact_lat, contact_long, speed, depth, bearing):
+        super().__init__("Vanguard", [], contact_lat, contact_long, speed, depth, bearing)
+        self.prop_noise = 280
+        self.pump_noise = 1250
+        self.cav_noise = 2300
+        self.prop_noise_db = 91
+        self.pump_noise_db = 81
+        self.cav_noise_db = 86
+        self.source_noise = 102
+        self.cav_speed = 13
+
+        self.tones = [
+            Tone(freq=self.prop_noise, db=self.prop_noise_db, label="Pump-jet", harmonics=2, harmonic_drop=8),
+            Tone(freq=self.pump_noise, db=self.pump_noise_db, label="Pump", harmonics=2, harmonic_drop=4),
+            Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
+        ]
+        apply_blade_count_metadata(self, "Vanguard")
+
+
+class TrafalgarSubmarine(Contact):
+    # RN Trafalgar-class SSN: older pump-jet boat, louder machinery than Astute.
+    def __init__(self, name, contact_lat, contact_long, speed, depth, bearing):
+        super().__init__("Trafalgar", [], contact_lat, contact_long, speed, depth, bearing)
+        self.prop_noise = 380
+        self.pump_noise = 1450
+        self.cav_noise = 2700
+        self.prop_noise_db = 94
+        self.pump_noise_db = 85
+        self.cav_noise_db = 90
+        self.source_noise = 108
+        self.cav_speed = 11
+
+        self.tones = [
+            Tone(freq=self.prop_noise, db=self.prop_noise_db, label="Pump-jet", harmonics=3, harmonic_drop=7),
+            Tone(freq=self.pump_noise, db=self.pump_noise_db, label="Pump", harmonics=2, harmonic_drop=4),
+            Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
+        ]
+        apply_blade_count_metadata(self, "Trafalgar")
+
+
 class BUTECEmitter(Contact):
     def __init__(self, name, contact_lat, contact_long, speed, depth, bearing):
         super().__init__("Yasen", [], contact_lat, contact_long, speed, depth, bearing)
@@ -9925,6 +10156,10 @@ sub_classes = {
     'Delta': DeltaIVSubmarine,
     'Borei': BoreiSubmarine,
     'Yasen': YasenSubmarine,
+    'Astute': AstuteSubmarine,
+    'Vanguard': VanguardSubmarine,
+    'Trafalgar': TrafalgarSubmarine,
+    'American': AstuteSubmarine,  # legacy saves
     'Emitter': BUTECEmitter
 }
 
@@ -9933,7 +10168,7 @@ def resolve_submarine_class_selection(selected_class):
     selected_class = str(selected_class or '').strip()
     if selected_class.lower() == 'random':
         return random.choice(REAL_SUBMARINE_CLASS_OPTIONS)
-    return selected_class
+    return LEGACY_SUBMARINE_CLASS_ALIASES.get(selected_class, selected_class)
 
 
 # ---------------------------------------------------------------------------
@@ -11491,6 +11726,32 @@ def apply_ship_route_elapsed_position(contact, now=None):
     return True
 
 
+def ship_route_acceptance_radius_nm(contact):
+    # A ship can't get closer to a waypoint than its turning circle allows, so a
+    # fixed ~93 m capture radius makes faster ships orbit a waypoint forever.
+    # Scale the capture radius with the current turning radius instead.
+    speed_kts = max(0.0, float(getattr(contact, "speed", 0.0) or 0.0))
+    turn_rate_rad_s = math.radians(max(0.01, ship_command_turn_rate_dps))
+    turn_radius_nm = (speed_kts / 3600.0) / turn_rate_rad_s
+    return max(ship_route_arrival_radius_nm, turn_radius_nm)
+
+
+def ship_route_waypoint_reached(contact, leg_start, leg_end, distance_nm):
+    radius_nm = ship_route_acceptance_radius_nm(contact)
+    if distance_nm <= radius_nm:
+        return True
+    # Also count the waypoint as reached once the ship has passed abeam of it
+    # (crossed the line through the waypoint perpendicular to the leg), as long
+    # as it is still nearby. This catches overshoots that would otherwise circle.
+    if distance_nm > max(4.0 * radius_nm, 0.25):
+        return False
+    if haversine(leg_start[0], leg_start[1], leg_end[0], leg_end[1]) <= 1e-6:
+        return True
+    leg_bearing = haversine_bearing(leg_start[0], leg_start[1], leg_end[0], leg_end[1])
+    to_wpt_bearing = haversine_bearing(contact.contact_lat, contact.contact_long, leg_end[0], leg_end[1])
+    return abs((to_wpt_bearing - leg_bearing + 180.0) % 360.0 - 180.0) > 90.0
+
+
 def update_ship_route_following(contact):
     if getattr(contact, "internal_type", "") != "Surface-Ship" or not getattr(contact, "route_active", False):
         return False
@@ -11508,7 +11769,7 @@ def update_ship_route_following(contact):
         return False
     target_lat, target_lon = points[next_index]
     distance_nm = haversine(contact.contact_lat, contact.contact_long, target_lat, target_lon)
-    if distance_nm <= ship_route_arrival_radius_nm:
+    if ship_route_waypoint_reached(contact, points[index], (target_lat, target_lon), distance_nm):
         contact.route_index = next_index
         if not getattr(contact, "route_loop", False) and next_index >= len(points) - 1:
             contact.route_active = False
@@ -14531,6 +14792,7 @@ for sub_conf in config["submarines"]:  # note plural "submarines"
     if route_config is not None and configure_ship_route(submarine, route_config):
         apply_ship_route_elapsed_position(submarine)
     apply_saved_contact_state(submarine, sub_conf)
+    apply_player_team_identity(submarine)
     if getattr(submarine, "source", "") == "HostCivilian" and getattr(submarine, "host_civilian_owner", ""):
         host_civilian_traffic_generated_origins.add(str(submarine.host_civilian_owner))
     contacts.append(submarine)
@@ -15089,6 +15351,8 @@ while running:
             if event.ui_element == multiplayer_team_dropdown:
                 MULTIPLAYER_TEAM = dropdown_value(event.text)
                 update_multiplayer_settings_from_menu()
+                for team_contact in contacts:
+                    apply_player_team_identity(team_contact)
                 sync_multiplayer_menu_status()
             if event.ui_element == multiplayer_contact_dropdown:
                 ownship_control_contact_key = dropdown_value(event.text)
@@ -15124,8 +15388,6 @@ while running:
                     row.update_route_visibility()
                 if event.ui_element == row.team_dropdown:
                     row.set_team(dropdown_value(event.text))
-                if event.ui_element == row.model_library_dropdown:
-                    row.set_model_library(dropdown_value(event.text))
 
         if event.type == pygame_gui.UI_BUTTON_PRESSED:
             if event.ui_element == model_browser_close_button:
@@ -15478,6 +15740,7 @@ while running:
                     if route_config is not None and configure_ship_route(submarine, route_config):
                         apply_ship_route_elapsed_position(submarine)
                     apply_saved_contact_state(submarine, sub_conf)
+                    apply_player_team_identity(submarine)
                     if getattr(submarine, "source", "") == "HostCivilian" and getattr(submarine, "host_civilian_owner", ""):
                         host_civilian_traffic_generated_origins.add(str(submarine.host_civilian_owner))
                     contacts.append(submarine)

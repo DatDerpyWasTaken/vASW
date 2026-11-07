@@ -27,9 +27,20 @@ Source levels also get a small random jitter of about +/-2 dB. Flow noise is sti
 | Yasen | Propeller | 500 | 95 | 3 | 6 | 14 kt |
 | Yasen | Pump | 1700 | 82.5 | 2 | 4 | 14 kt |
 | Yasen | Cavitation | 3000 | 87.5 | 1 | default | 14 kt |
+| Astute | Pump-jet | 420 | 88 | 2 | 8 | 16 kt |
+| Astute | Pump | 1650 | 78 | 2 | 4 | 16 kt |
+| Astute | Cavitation | 3200 | 84 | 1 | default | 16 kt |
+| Vanguard | Pump-jet | 280 | 91 | 2 | 8 | 13 kt |
+| Vanguard | Pump | 1250 | 81 | 2 | 4 | 13 kt |
+| Vanguard | Cavitation | 2300 | 86 | 1 | default | 13 kt |
+| Trafalgar | Pump-jet | 380 | 94 | 3 | 7 | 11 kt |
+| Trafalgar | Pump | 1450 | 85 | 2 | 4 | 11 kt |
+| Trafalgar | Cavitation | 2700 | 90 | 1 | default | 11 kt |
 | Emitter | Propeller | 500 | 100 | 3 | 6 | 0 kt |
 | Emitter | Pump | 1000 | 100 | 2 | 4 | 0 kt |
 | Emitter | Cavitation | 1500 | 100 | 1 | default | 0 kt |
+
+British classes (Astute, Vanguard, Trafalgar) replace the old generic "American" class; saved contacts using "American" load as Astute. These are game-balance values, not real signatures.
 
 ## Military Surface Ships
 

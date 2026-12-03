@@ -1,49 +1,136 @@
 {
   "button": {
     "colours": {
-      "normal_bg": "#0a0a14",
-      "hovered_bg": "#141428",
-      "active_bg": "#141428",
-      "disabled_bg": "#141428",
-      "normal_text": "#ECEFF4",
+      "normal_bg": "#1e2226",
+      "hovered_bg": "#2c3238",
+      "active_bg": "#343b42",
+      "disabled_bg": "#191c1f",
+      "normal_text": "#bac2ca",
       "hovered_text": "#FFFFFF",
-      "active_text": "#88C0D0",
-      "normal_border": "#0a0a14",
-      "hovered_border": "#141428",
-      "active_border": "#141428",
-      "disabled_border": "#141428"
+      "active_text": "#FFFFFF",
+      "normal_border": "#3e454d",
+      "hovered_border": "#5c96dc",
+      "active_border": "#5c96dc",
+      "disabled_border": "#2a2f34",
+      "disabled_text": "#5a626a"
     },
     "font": {
-      "name": "Roboto Mono",
-      "size": 14
+      "name": "tac_mono",
+      "size": "13"
     },
     "misc": {
       "shape": "rectangle",
       "shape_corner_radius": "0",
-      "border_width": "0",
+      "border_width": "1",
       "shadow_width": "0"
     }
   },
-
-  "text_entry_line": {
+  "@menu_button": {
     "colours": {
-      "dark_bg": "#0a0a14",
+      "normal_bg": "#151a2b",
+      "hovered_bg": "#1f2640",
+      "active_bg": "#273050",
+      "disabled_bg": "#10131f",
       "normal_text": "#ECEFF4",
-      "selected_text": "#FFFFFF",
-      "selected_bg": "#141428",
-      "normal_border": "#141428",
-      "active_border": "#88C0D0"
+      "hovered_text": "#FFFFFF",
+      "active_text": "#FFFFFF",
+      "disabled_text": "#5b6378",
+      "normal_border": "#2a3150",
+      "hovered_border": "#88C0D0",
+      "active_border": "#88C0D0",
+      "disabled_border": "#1c2135"
+    },
+    "misc": {
+      "shape": "rounded_rectangle",
+      "shape_corner_radius": "4",
+      "border_width": "1",
+      "shadow_width": "0"
     },
     "font": {
-      "name": "Roboto Mono",
-      "size": 10
+      "name": "noto_sans",
+      "size": "14"
+    }
+  },
+  "#start_button": {
+    "colours": {
+      "normal_bg": "#2f7a4b",
+      "hovered_bg": "#3a9159",
+      "active_bg": "#45a565",
+      "normal_text": "#FFFFFF",
+      "hovered_text": "#FFFFFF",
+      "active_text": "#FFFFFF",
+      "normal_border": "#3a9159",
+      "hovered_border": "#99C979",
+      "active_border": "#99C979"
+    },
+    "font": {
+      "name": "noto_sans",
+      "size": "14"
+    }
+  },
+  "#segment_on": {
+    "colours": {
+      "normal_bg": "#1f4a5a",
+      "hovered_bg": "#27596b",
+      "active_bg": "#27596b",
+      "disabled_bg": "#16262e",
+      "normal_text": "#FFFFFF",
+      "hovered_text": "#FFFFFF",
+      "disabled_text": "#7f8a99",
+      "normal_border": "#88C0D0",
+      "hovered_border": "#88C0D0",
+      "disabled_border": "#2f4a55"
+    }
+  },
+  "@menu_label": {
+    "colours": {
+      "normal_text": "#8A93A8"
+    },
+    "font": {
+      "name": "noto_sans",
+      "size": "14"
+    },
+    "misc": {
+      "text_horiz_alignment": "left"
+    }
+  },
+  "#mp_status": {
+    "colours": {
+      "normal_text": "#D8DEE9"
+    },
+    "font": {
+      "name": "noto_sans",
+      "size": "14"
+    }
+  },
+  "text_entry_line": {
+    "colours": {
+      "dark_bg": "#111316",
+      "normal_text": "#d6dce2",
+      "selected_text": "#FFFFFF",
+      "selected_bg": "#2f4f74",
+      "normal_border": "#3e454d",
+      "active_border": "#5c96dc"
+    },
+    "font": {
+      "name": "tac_mono",
+      "size": "13"
     },
     "misc": {
       "border_width": "1",
       "shadow_width": "0"
     }
   },
-
+  "#invalid_input": {
+    "colours": {
+      "normal_border": "#e06c6c",
+      "active_border": "#e06c6c",
+      "dark_bg": "#2a1216"
+    },
+    "misc": {
+      "border_width": "2"
+    }
+  },
   "text_entry_line.#valid_input": {
     "colours": {
       "normal_border": "#99C979",
@@ -56,18 +143,17 @@
       "active_border": "#b13b3b"
     }
   },
-
   "drop_down_menu": {
     "colours": {
-      "dark_bg": "#0a0a14",
-      "normal_text": "#ECEFF4",
+      "dark_bg": "#1e2226",
+      "normal_text": "#bac2ca",
       "selected_text": "#FFFFFF",
-      "normal_border": "#141428",
-      "active_border": "#88C0D0"
+      "normal_border": "#3e454d",
+      "active_border": "#5c96dc"
     },
     "font": {
-      "name": "Roboto Mono",
-      "size": 14
+      "name": "tac_mono",
+      "size": "13"
     },
     "misc": {
       "border_width": "1",
@@ -75,27 +161,24 @@
       "expand_direction": "up"
     }
   },
-
   "drop_down_menu.#valid_input": {
     "colours": {
       "normal_border": "#99C979",
       "active_border": "#99C979"
     }
   },
-
   "drop_down_menu.#invalid_input": {
     "colours": {
       "normal_border": "#b13b3b",
       "active_border": "#b13b3b"
     }
   },
-
   "drop_down_menu.#drop_down_options_list": {
     "colours": {
-      "dark_bg": "#0a0a14",
-      "normal_text": "#ECEFF4",
+      "dark_bg": "#1e2226",
+      "normal_text": "#bac2ca",
       "selected_text": "#FFFFFF",
-      "selected_bg": "#141428"
+      "selected_bg": "#2f4f74"
     },
     "misc": {
       "border_width": "1",
@@ -103,42 +186,41 @@
       "expand_direction": "up"
     }
   },
-
   "label": {
     "colours": {
-      "normal_text": "#D8DEE9"
+      "normal_text": "#9aa4ae"
     },
     "font": {
-      "name": "Roboto Mono",
-      "size": 14
+      "name": "tac_mono",
+      "size": "13"
     }
   },
-
   "label.#valid_input": {
     "colours": {
       "normal_text": "#99C979"
     }
   },
-
   "label.#invalid_input": {
     "colours": {
       "normal_text": "#b13b3b"
     }
   },
-
   "panel": {
     "colours": {
-      "dark_bg": "#05050a"
+      "dark_bg": "#14171a",
+      "normal_border": "#3e454d"
     },
     "misc": {
       "border_width": "1",
-      "shadow_width": "0"
+      "shadow_width": "0",
+      "shape": "rectangle",
+      "shape_corner_radius": "0"
     }
   },
   "text_box": {
     "colours": {
-      "dark_bg": "#05050A",
-      "normal_text": "#ECEFF4",
+      "dark_bg": "#14171a",
+      "normal_text": "#bac2ca",
       "link_text": "#88C0D0",
       "link_hover": "#FFFFFF"
     },
@@ -151,7 +233,6 @@
       "shadow_width": "0"
     }
   },
-
   "scrolling_container": {
     "colours": {
       "dark_bg": "#05050a",
@@ -169,6 +250,25 @@
       "shadow_width": "0",
       "scroll_bar_width": "10",
       "scroll_speed": "5"
+    }
+  },
+  "text_entry_box": {
+    "colours": {
+      "dark_bg": "#111316",
+      "normal_text": "#d6dce2",
+      "selected_bg": "#2f4f74",
+      "normal_border": "#3e454d",
+      "active_border": "#5c96dc"
+    },
+    "font": {
+      "name": "tac_mono",
+      "size": "14"
+    },
+    "misc": {
+      "border_width": "1",
+      "shadow_width": "0",
+      "shape": "rectangle",
+      "shape_corner_radius": "0"
     }
   }
 }

@@ -191,7 +191,7 @@ DIFAR_DETECTION_UPDATE_INTERVAL_SEC = 0.20
 DIFAR_HIDDEN_DETECTION_UPDATE_INTERVAL_SEC = 1.50
 DIFAR_DETECTION_UPDATE_JITTER_SEC = 0.45
 SOUND_SPEED_MPS = 1500.0
-APP_VERSION = "0.3.8"
+APP_VERSION = "0.3.9"
 GITHUB_OWNER = "DatDerpyWasTaken"
 GITHUB_REPO = "vASW"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -794,6 +794,34 @@ def injector_allows(contact):
     return (getattr(contact, "source", "") == "Website") == (injector_source == "WEBSITE")
 
 
+USV_MODEL_TITLE = "vASW USV Drone Boat"
+USV_PACKAGE = "vasw-usv-drone-boat"
+USV_BUNDLED_FOLDER = os.path.join("MSFS Community", USV_PACKAGE)  # shipped beside vASW.exe
+usv_package_check = {"time": -1e9, "installed": False, "told": False}
+
+
+def usv_package_installed():
+    """Is the drone boat package in an MSFS Community folder? Checked at most every 30 s."""
+    now = time.time()
+    if now - usv_package_check["time"] > 30.0:
+        usv_package_check["time"] = now
+        usv_package_check["installed"] = any(
+            os.path.isfile(os.path.join(community, USV_PACKAGE, "layout.json")) for community in msfs_community_dirs()
+        )
+    return usv_package_check["installed"]
+
+
+def usv_model_fallback(model_title):
+    """Use the normal surface ship model when the drone boat isn't installed in MSFS."""
+    if model_title != USV_MODEL_TITLE or usv_package_installed():
+        return model_title
+    if not usv_package_check["told"]:
+        usv_package_check["told"] = True
+        notify(f"USV drone boat model not installed in MSFS, showing a normal ship. "
+               f"Copy the \"{USV_BUNDLED_FOLDER}\" folder from the vASW folder into your MSFS Community folder, then restart MSFS.", "warn")
+    return configured_model_title_for_type("Surface-Ship", "Unknown") or gaist_model_config.get("default", "")
+
+
 def gaist_model_title_for_contact(contact):
     override = resolve_gaist_model_title(ship_model_pick(contact))
     if override:
@@ -811,7 +839,7 @@ def gaist_model_title_for_contact(contact):
     else:
         model_title = ""
         if model_library not in (MODEL_LIBRARY_SEAFRONT,):
-            model_title = configured_model_title_for_type(contact_type, contact_class)
+            model_title = usv_model_fallback(configured_model_title_for_type(contact_type, contact_class))
             if not model_title and contact_type == "Surface-Ship":
                 model_title = configured_model_title_for_type("Surface-Ship", "Unknown")
             if not model_title and contact_type == "Surface-Ship":

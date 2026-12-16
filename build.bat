@@ -31,6 +31,8 @@ python -m PyInstaller ^
   --add-data "SimConnect;SimConnect" ^
   --add-data "aircraft_position.json;." ^
   --add-data "docs;docs" ^
+  --add-data "usv_model\vasw-usv-drone-boat;MSFS Community\vasw-usv-drone-boat" ^
+  --add-data "usv_model\README.txt;MSFS Community" ^
   --hidden-import scipy.signal ^
   --hidden-import matplotlib.backends.backend_agg ^
   vASW.py

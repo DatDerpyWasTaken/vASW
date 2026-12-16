@@ -1,0 +1,54 @@
+{
+  "content": [
+    {
+      "path": "ContentInfo/vasw-usv-drone-boat/Thumbnail.jpg",
+      "size": 8872,
+      "date": 134419341455248012
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/model.cfg",
+      "size": 31,
+      "date": 134419341417720418
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/vasw-usv.xml",
+      "size": 1382,
+      "date": 134419341417710426
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/vasw-usv_LOD0.bin",
+      "size": 531068,
+      "date": 134419341416254224
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/vasw-usv_LOD0.gltf",
+      "size": 14276,
+      "date": 134419341416284210
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/vasw-usv_LOD1.bin",
+      "size": 250012,
+      "date": 134419341417313916
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/vasw-usv_LOD1.gltf",
+      "size": 14250,
+      "date": 134419341417343914
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/vasw-usv_LOD2.bin",
+      "size": 81560,
+      "date": 134419341417670412
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/model/vasw-usv_LOD2.gltf",
+      "size": 7461,
+      "date": 134419341417700408
+    },
+    {
+      "path": "SimObjects/Boats/vasw-usv/sim.cfg",
+      "size": 625,
+      "date": 134419341417730406
+    }
+  ]
+}

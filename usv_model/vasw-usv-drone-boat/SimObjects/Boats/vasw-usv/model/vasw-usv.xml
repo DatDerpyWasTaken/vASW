@@ -1,0 +1,38 @@
+<?xml version="1.0" ?>
+<ModelInfo version="1.1" guid="{6f0c2a51-7d3e-4b8e-9a51-2c1d0e5a7b31}">
+	<LODS>
+		<LOD MinSize="20" ModelFile="vasw-usv_LOD0.gltf"/>
+		<LOD MinSize="6" ModelFile="vasw-usv_LOD1.gltf"/>
+		<LOD MinSize="0" ModelFile="vasw-usv_LOD2.gltf"/>
+	</LODS>
+	<Behaviors>
+		<Include ModelBehaviorFile="Asobo\Generic\FX.xml"/>
+		<Component ID="FX_WakeL">
+			<OverrideTemplateParameters>
+				<FX_GUID>{355F1A56-394A-44C6-8A02-14BBF85A4B10}</FX_GUID>
+				<FX_CODE>(A:GROUND VELOCITY, knot) 6 &gt;</FX_CODE>
+			</OverrideTemplateParameters>
+			<Component ID="FX_WakeL_node" Node="wakel">
+				<UseTemplate Name="ASOBO_GT_FX"/>
+			</Component>
+		</Component>
+		<Component ID="FX_WakeR">
+			<OverrideTemplateParameters>
+				<FX_GUID>{355F1A56-394A-44C6-8A02-14BBF85A4B10}</FX_GUID>
+				<FX_CODE>(A:GROUND VELOCITY, knot) 6 &gt;</FX_CODE>
+			</OverrideTemplateParameters>
+			<Component ID="FX_WakeR_node" Node="waker">
+				<UseTemplate Name="ASOBO_GT_FX"/>
+			</Component>
+		</Component>
+		<Component ID="FX_BWake">
+			<OverrideTemplateParameters>
+				<FX_GUID>{B10F1A56-394A-44C6-8A02-14BBF85A4B10}</FX_GUID>
+				<FX_CODE>(A:GROUND VELOCITY, knot) 6 &gt;</FX_CODE>
+			</OverrideTemplateParameters>
+			<Component ID="FX_BWake_node" Node="bwake">
+				<UseTemplate Name="ASOBO_GT_FX"/>
+			</Component>
+		</Component>
+	</Behaviors>
+</ModelInfo>

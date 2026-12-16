@@ -35,6 +35,8 @@ import hf_orders
 import vlf_comms
 import sea_route
 import secret_store
+import danger_areas
+import web_relay
 import pyaudio
 from queue import Queue
 import re
@@ -189,7 +191,7 @@ DIFAR_DETECTION_UPDATE_INTERVAL_SEC = 0.20
 DIFAR_HIDDEN_DETECTION_UPDATE_INTERVAL_SEC = 1.50
 DIFAR_DETECTION_UPDATE_JITTER_SEC = 0.45
 SOUND_SPEED_MPS = 1500.0
-APP_VERSION = "0.3.7"
+APP_VERSION = "0.3.8"
 GITHUB_OWNER = "DatDerpyWasTaken"
 GITHUB_REPO = "vASW"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -227,6 +229,7 @@ ownship_commanded_speed = 0.0
 ownship_current_speed = 0.0
 ownship_commanded_depth = 0.0
 ownship_current_depth = 0.0
+ownship_depth_limit = None
 ownship_route_waypoints = []
 ownship_route_index = 0
 ownship_route_active = False
@@ -914,11 +917,14 @@ def apply_ship_command_dynamics(contact, dt_seconds):
     current_speed = max(0.0, float(getattr(contact, "speed", 0.0) or 0.0))
     target_speed = max(0.0, float(getattr(contact, "commanded_speed", current_speed) or 0.0))
     speed_rate = ship_command_accel_kts_s if target_speed > current_speed else ship_command_decel_kts_s
+    turn_rate = ship_command_turn_rate_dps
+    if contact_is_usv(contact):
+        speed_rate, turn_rate = USV_ACCEL_KTS_S, USV_TURN_RATE_DPS
     contact.speed = ship_approach_value(current_speed, target_speed, speed_rate * dt_seconds)
     contact.bearing = ship_approach_bearing(
         float(getattr(contact, "bearing", 0.0) or 0.0),
         float(getattr(contact, "commanded_heading", getattr(contact, "bearing", 0.0)) or 0.0),
-        ship_command_turn_rate_dps * dt_seconds
+        turn_rate * dt_seconds
     )
 
 def ship_visual_latlon(contact, lead_seconds=0.0):
@@ -2309,6 +2315,8 @@ def point_over_visible_ui(screen_pos):
     ui_pos = internal_mouse_pos(screen_pos) if "internal_mouse_pos" in globals() else screen_pos
     if "point_over_game_bars" in globals() and point_over_game_bars(ui_pos):
         return True
+    if "map_options_hit" in globals() and map_options_hit(ui_pos):
+        return True
     for element, _ in list(ui_elements):
         try:
             if hasattr(element, "alive") and not element.alive():
@@ -2336,7 +2344,7 @@ internal_contact_type_list = {
     "Surface-Ship": [
         "Destroyer", "Frigate", "Carrier", "Civilian", "Cruise", "Fishing", "Hospital", "Cutter",
         "Tanker", "Triton", "Adelaide", "Juan Carlos", "Arleigh Burke", "Independence",
-        "Ticonderoga", "Sinking Container Ship", "Sinking Sail Ship", "Unknown"
+        "Ticonderoga", "Sinking Container Ship", "Sinking Sail Ship", "USV", "Unknown"
     ],
     "Air": ["Aircraft", "Helicopter", "Unknown"],
     "Land": ["Fixed Site", "Vehicle", "Unknown"],
@@ -3059,7 +3067,8 @@ class ContactDefineRow:
         )
 
         # Shadow target by contact name. Blank means independent movement.
-        self.shadow_target_label, y_pos = add_section("Shadow Target", XM)
+        # A USV runs at this target instead (a training hit; nothing is damaged).
+        self.shadow_target_label, y_pos = add_section("Shadow / USV Target", XM)
         self.shadow_target_textbox = pygame_gui.elements.UITextEntryLine(
             relative_rect=pygame.Rect((field_x, y_pos), (WIDTH, INPUT_H)),
             manager=manager,
@@ -5630,6 +5639,8 @@ class XBT:
 
     def __init__(self, lat_value, lon_value, max_depth=2600, position=None, label="XBT", when=None):
         self.max_depth = int(max_depth)
+        # A dropped probe stops when it hits the seabed.
+        self.water_depth = sea_depth_at(lat_value, lon_value) if position is not None else None
         self.position = pygame.Vector2(position) if position is not None else None
         self.label = label
         self.dropped_at = time.time() if position is not None else None  # None: already measured
@@ -5664,6 +5675,8 @@ class XBT:
             self.sound_profile.append((d, self.speed_at(d)))
         self.curve = []  # (depth, temperature, sound speed) every 2 m, for drawing
         self.probe_max = min(XBT_PROBE_MAX, float(self.max_depth))
+        if self.water_depth:
+            self.probe_max = max(10.0, min(self.probe_max, float(self.water_depth)))
         for d in range(0, int(self.probe_max) + 1, 2):
             self.curve.append((d, self.temp_at(d), self.speed_at(d)))
         self.channel_axis = min((row for row in self.sound_profile if row[0] >= self.layer_band()[1]), key=lambda row: row[1])[0]
@@ -5771,11 +5784,23 @@ def layer_share_crossed(source_depth_m, receiver_depth_m):
 
 
 def buoy_depth_m(buoy):
-    """Buoy depths are set in feet."""
-    return max(0.0, float(getattr(buoy, "depth", 0) or 0)) * 0.3048
+    """Buoy depths are set in feet. In shallow water the hydrophone stops just off the bottom."""
+    depth = max(0.0, float(getattr(buoy, "depth", 0) or 0)) * 0.3048
+    return buoy_depth_on_seabed(buoy, depth)
 
 
-def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0):
+def buoy_depth_on_seabed(buoy, depth):
+    try:
+        water = sea_depth_at(*pix_to_latlong(buoy.x, buoy.y))
+    except (AttributeError, TypeError):
+        return depth
+    if water:
+        depth = min(depth, max(0.0, water - 3.0))
+    return depth
+
+
+def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, water_depth_m=None):
+    bottom = seabed_depth if water_depth_m is None else float(water_depth_m)
     distance_nmi = max(0.0, float(distance_nmi))
     source_depth_m = max(0.0, float(source_depth_m or 0))
     receiver_depth_m = max(0.0, float(receiver_depth_m or 0))
@@ -5794,6 +5819,7 @@ def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receive
     axis_depth = water.channel_axis
     in_deep_channel = (
         distance_nmi >= 4.0 and
+        bottom >= axis_depth + 300.0 and
         freq_khz <= 1.5 and
         abs(source_depth_m - axis_depth) <= 260.0 and
         abs(receiver_depth_m - axis_depth) <= 360.0
@@ -5811,9 +5837,10 @@ def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receive
     if same_surface_duct:
         extra_loss -= min(6.0, 1.5 + 0.18 * distance_nmi)
 
-    near_bottom = (
-        source_depth_m >= seabed_depth - 180 or
-        receiver_depth_m >= seabed_depth - 180
+    # In shallow water seabed_path_loss() counts the bottom instead.
+    near_bottom = bottom >= DEEP_WATER_M and (
+        source_depth_m >= bottom - 180 or
+        receiver_depth_m >= bottom - 180
     )
     if near_bottom:
         extra_loss += min(10.0, 3.0 + 1.2 * distance_nmi)
@@ -5821,8 +5848,9 @@ def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receive
     return extra_loss
 
 
-def bottom_clutter_db(distance_nmi, sonar_depth_m, freq_hz):
-    bottom_gap = max(0.0, seabed_depth - float(sonar_depth_m or 0))
+def bottom_clutter_db(distance_nmi, sonar_depth_m, freq_hz, water_depth_m=None):
+    bottom = seabed_depth if water_depth_m is None else float(water_depth_m)
+    bottom_gap = max(0.0, bottom - float(sonar_depth_m or 0))
     if bottom_gap > 1400:
         bottom_factor = 0.35
     else:
@@ -6198,6 +6226,8 @@ def sync_multiplayer_menu_status():
     team = dropdown_value(MULTIPLAYER_TEAM) if player_type != "Aircraft" else ""
     password_suffix = f" / {multiplayer_password_status_label_text()}" if multiplayer_role in ("SERVER", "HOST", "JOIN") else ""
     suffix = f" / {platform}" + (f" / {team}" if team else "") + password_suffix
+    if multiplayer_role != "OFF":
+        suffix += f" / {multiplayer_link_label()}"
     if player_type in ("Ship", "Submarine"):
         suffix += f" / {dropdown_value(ownship_control_contact_key)}"
     if multiplayer_role == "OFF":
@@ -6335,6 +6365,7 @@ def step_radar_range(direction):
     radar_terrain_cache["key"] = None
     return radar_range
 bearing_lines_visible = True
+danger_areas_visible = True
 
 map_mode_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((970, 10), (90, 28)),
@@ -6482,6 +6513,9 @@ search_pattern_saved_references = []
 search_pattern_output_string = ""
 search_pattern_selected_type = "Parallel Sweep"
 search_pattern_anchor_mode = "START"
+search_pattern_imported = False  # the route came from typed waypoints, not the settings
+search_editing = None  # the saved search being changed, or None
+SEARCH_REACHED_NM = 0.5  # this close to a waypoint counts as flying over it
 
 search_pattern_panel = pygame_gui.elements.UIPanel(
     relative_rect=pygame.Rect((1048, 54), (840, 386)),
@@ -6758,6 +6792,8 @@ search_pattern_ui_elements = [
 
 
 def set_search_pattern_panel_visible(visible):
+    if not visible and "stop_search_edit" in globals():
+        stop_search_edit()
     for element in search_pattern_ui_elements:
         if visible:
             element.show()
@@ -6876,7 +6912,7 @@ spectrogram_marker_type_list = ["Marks Off", "Submarine", "Mil Surface", "Civ Su
 spectrogram_marker_class_list = {
     "Marks Off": ["None"],
     "Submarine": ["Kilo", "Akula", "Delta IV", "Borei", "Yasen", "Astute", "Vanguard", "Trafalgar", "Emitter"],
-    "Mil Surface": ["Destroyer", "Frigate", "Carrier", "Warship"],
+    "Mil Surface": ["Destroyer", "Frigate", "Carrier", "Warship", "USV"],
     "Civ Surface": ["Fishing", "Yacht", "Tug", "Ferry", "Tanker", "Cargo"],
     "Biological": ["Whale", "Dolphin", "Krill"]
 }
@@ -6894,6 +6930,7 @@ spectrogram_marker_frequencies = {
     ("Mil Surface", "Frigate"): [105, 215, 820, 1650, 2400],
     ("Mil Surface", "Carrier"): [60, 125, 360, 720, 2400],
     ("Mil Surface", "Warship"): [100, 205, 760, 2400],
+    ("Mil Surface", "USV"): [175, 700, 2600],
     ("Civ Surface", "Fishing"): [95, 185, 740, 2100],
     ("Civ Surface", "Yacht"): [145, 520, 1180, 2100],
     ("Civ Surface", "Tug"): [80, 160, 620, 2100],
@@ -8130,13 +8167,15 @@ class Sonobuoy(pygame.sprite.Sprite):
                 strongest_tone = None
                 received_db = None
                 best_snr = None
+                path = seabed_path(contact.contact_lat, contact.contact_long, sono_lat, sono_lon)
                 for tone in contact.tones:
                     tone_received_db = difar_received_db(
                         tone.db,
                         contact_range_nm,
                         tone.freq,
                         getattr(contact, "depth", 0),
-                        buoy_depth_m(self)
+                        buoy_depth_m(self),
+                        path
                     )
                     tone_snr = tone_received_db - difar_background_noise_db(tone.freq)
                     if tone_snr < DIFAR_MIN_SNR_DB:
@@ -8336,6 +8375,7 @@ class Torpedo:
         distance_nm = world_distance_nm(self.pos, contact_pos)
         best_snr = None
         best_frequency_error = None
+        path = seabed_path(*pix_to_latlong(self.pos.x, self.pos.y), contact.contact_lat, contact.contact_long)
         for tone in contact.tones:
             frequency_error = abs(tone.freq - self.target_frequency)
             if frequency_error > max(180.0, self.target_frequency * 0.22):
@@ -8345,7 +8385,8 @@ class Torpedo:
                 distance_nm,
                 tone.freq,
                 getattr(contact, "depth", 0),
-                getattr(contact, "depth", 0)  # the torpedo dives to its target
+                getattr(contact, "depth", 0),  # the torpedo dives to its target
+                path
             )
             snr = received_db - difar_background_noise_db(tone.freq)
             if best_snr is None or snr > best_snr:
@@ -9812,9 +9853,10 @@ class Tone:
         return components
     
     def calc_received_db(self,sono_latlong, contact_lat,contact_long):
-        dist = haversine(contact_lat,contact_long,pix_to_latlong(sono_latlong[0],sono_latlong[1])[0],pix_to_latlong(sono_latlong[0],sono_latlong[1])[1])
-
-        return self.db - difar_transmission_loss(dist, self.freq)
+        sono_lat, sono_lon = pix_to_latlong(sono_latlong[0], sono_latlong[1])
+        dist = haversine(contact_lat, contact_long, sono_lat, sono_lon)
+        path = seabed_path(contact_lat, contact_long, sono_lat, sono_lon)
+        return self.db - difar_transmission_loss(dist, self.freq) - seabed_path_loss(path, dist, self.freq)
         
 
         
@@ -10015,6 +10057,185 @@ def bearing_from_world_to_world(start_world, end_world):
     start_lat, start_lon = pix_to_latlong(start_world.x, start_world.y)
     end_lat, end_lon = pix_to_latlong(end_world.x, end_world.y)
     return haversine_bearing(start_lat, start_lon, end_lat, end_lon)
+
+
+# --- Seabed (NOAA ETOPO1, around the UK) ---
+SEABED_FILE = os.path.join("assets", "uk_seabed.npz")
+SEABED_CLEARANCE_M = 20.0  # a sub keeps this much water under it
+SEABED_LOOK_AHEAD_S = 60.0  # and comes up early for shallower water ahead
+
+
+def load_seabed():
+    try:
+        with np.load(SEABED_FILE) as data:
+            return {"z": data["z"], "south": float(data["south"]), "west": float(data["west"]), "step": float(data["step"])}
+    except (OSError, KeyError, ValueError) as exc:
+        print(f"Seabed depths were not loaded: {exc}")
+        return None
+
+
+seabed = load_seabed()
+
+
+def sea_depth_at(lat_value, lon_value):
+    """Metres of water here, 0 on land, or None outside the area vASW knows."""
+    if seabed is None or lat_value is None or lon_value is None:
+        return None
+    heights = seabed["z"]
+    row = (float(lat_value) - seabed["south"]) / seabed["step"]
+    col = (float(lon_value) - seabed["west"]) / seabed["step"]
+    if not (0 <= row <= heights.shape[0] - 1 and 0 <= col <= heights.shape[1] - 1):
+        return None
+    r0, c0 = min(int(row), heights.shape[0] - 2), min(int(col), heights.shape[1] - 2)
+    fr, fc = row - r0, col - c0
+    height = (
+        float(heights[r0, c0]) * (1 - fr) * (1 - fc) + float(heights[r0, c0 + 1]) * (1 - fr) * fc
+        + float(heights[r0 + 1, c0]) * fr * (1 - fc) + float(heights[r0 + 1, c0 + 1]) * fr * fc
+    )
+    return max(0.0, -height)
+
+
+def sub_depth_limit(contact, lat_value=None, lon_value=None):
+    """Deepest a sub may go here: the seabed less clearance, checking a minute ahead. None if unknown."""
+    lat_value = contact.contact_lat if lat_value is None else lat_value
+    lon_value = contact.contact_long if lon_value is None else lon_value
+    depths = [sea_depth_at(lat_value, lon_value)]
+    ahead_nm = float(getattr(contact, "speed", 0.0) or 0.0) * SEABED_LOOK_AHEAD_S / 3600.0
+    if ahead_nm > 0.05:
+        depths.append(sea_depth_at(*destination_from_bearing(lat_value, lon_value, float(contact.bearing or 0.0), ahead_nm)))
+    depths = [depth for depth in depths if depth is not None]
+    if not depths:
+        return None
+    return max(0.0, min(depths) - SEABED_CLEARANCE_M)
+
+
+# --- Seabed and sound ---
+SEABED_PATH_STEP_NM = 0.5
+SEABED_PATH_POINTS = 40
+SEABED_END_NM = 0.5  # land this close to either end doesn't block (the grid is about 1 NM)
+DEEP_WATER_M = 600.0  # deeper than this the seabed hardly matters
+SEABED_LAND_LOSS_DB = 80.0
+seabed_path_cache = {}
+
+
+def seabed_path(lat1, lon1, lat2, lon2):
+    """Water depths on the straight line between two places: shallowest, mean, land in the way, or None if not known."""
+    if seabed is None or None in (lat1, lon1, lat2, lon2):
+        return None
+    key = (round(float(lat1), 3), round(float(lon1), 3), round(float(lat2), 3), round(float(lon2), 3))
+    if key in seabed_path_cache:
+        return seabed_path_cache[key]
+    if len(seabed_path_cache) > 20000:
+        seabed_path_cache.clear()
+    distance_nm = haversine(lat1, lon1, lat2, lon2)
+    count = int(min(SEABED_PATH_POINTS, max(3, distance_nm / SEABED_PATH_STEP_NM + 2)))
+    share = np.linspace(0.0, 1.0, count)
+    heights = seabed["z"]
+    rows = (lat1 + (lat2 - lat1) * share - seabed["south"]) / seabed["step"]
+    cols = (lon1 + (lon2 - lon1) * share - seabed["west"]) / seabed["step"]
+    inside = (rows >= 0) & (rows <= heights.shape[0] - 1) & (cols >= 0) & (cols <= heights.shape[1] - 1)
+    if inside.sum() < 2:
+        seabed_path_cache[key] = None
+        return None
+    rows, cols, share = rows[inside], cols[inside], share[inside]
+    r0 = np.minimum(rows.astype(int), heights.shape[0] - 2)
+    c0 = np.minimum(cols.astype(int), heights.shape[1] - 2)
+    fr, fc = rows - r0, cols - c0
+    height = (
+        heights[r0, c0] * (1 - fr) * (1 - fc) + heights[r0, c0 + 1] * (1 - fr) * fc
+        + heights[r0 + 1, c0] * fr * (1 - fc) + heights[r0 + 1, c0 + 1] * fr * fc
+    )
+    depths = np.maximum(0.0, -height)
+    edge = min(0.45, SEABED_END_NM / max(distance_nm, 0.01))
+    middle = depths[(share > edge) & (share < 1.0 - edge)]
+    if middle.size == 0:
+        middle = depths
+    found = {
+        "shallowest": float(middle.min()),
+        "mean": float(depths.mean()),
+        "land": bool((middle <= 1.0).any()),
+    }
+    seabed_path_cache[key] = found
+    return found
+
+
+def seabed_path_loss(path, distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0):
+    """Extra dB the seabed takes on the way. 0 in deep water or where depths aren't known."""
+    if not path:
+        return 0.0
+    if path["land"]:
+        return SEABED_LAND_LOSS_DB
+    distance_km = max(0.0, float(distance_nmi)) * 1.852
+    freq_hz = max(1.0, float(freq_hz))
+    mean = max(5.0, path["mean"])
+    shallowest = max(2.0, path["shallowest"])
+    loss = 0.0
+    # In shallow water the sound keeps hitting the bottom and loses some each time. High tones lose more.
+    if mean < DEEP_WATER_M:
+        per_km = min(2.0, 30.0 / mean) * (0.6 + 0.4 * min(1.0, freq_hz / 1000.0)) * (1.0 - mean / DEEP_WATER_M)
+        loss += min(25.0, per_km * distance_km)
+    # Low tones don't fit in very shallow water and die out.
+    cutoff_hz = 1500.0 / (4.0 * shallowest * 0.47)
+    if freq_hz < cutoff_hz:
+        loss += min(30.0, 20.0 * math.log10(cutoff_hz / freq_hz))
+    # A bank or ridge higher than both ends hides one from the other.
+    hidden_m = min(float(source_depth_m or 0), float(receiver_depth_m or 0)) - shallowest
+    if hidden_m > 0:
+        loss += min(15.0, hidden_m / 15.0)
+    return loss
+
+
+def seabed_profile(lat1, lon1, lat2, lon2, count=60):
+    """(range NM, water depth) along a line for the ray trace, or None if not known."""
+    if seabed is None:
+        return None
+    distance_nm = haversine(lat1, lon1, lat2, lon2)
+    points = []
+    for index in range(count):
+        share = index / (count - 1)
+        depth = sea_depth_at(lat1 + (lat2 - lat1) * share, lon1 + (lon2 - lon1) * share)
+        if depth is None:
+            return None
+        if distance_nm * share <= SEABED_END_NM:
+            depth = max(depth, 5.0)
+        points.append((distance_nm * share, depth))
+    return points
+
+
+def update_seabed_depths(dt_seconds):
+    """Keep subs off the seabed. A sub held shallower goes down to its depth once the water is deep enough."""
+    if multiplayer_role == "JOIN" or (in_menu and not multiplayer_is_host_role()):
+        return
+    rate = HF_DEPTH_RATE_MPS * max(0.0, dt_seconds)
+    for contact in contacts:
+        if not contact_is_submarine(contact):
+            continue
+        if player_is_submarine() and contact.track_number == ownship_control_contact_track:
+            continue  # handled with the player's own controls
+        first = not hasattr(contact, "depth_limit")
+        limit = contact.depth_limit = sub_depth_limit(contact)
+        if limit is None:
+            continue
+        depth = float(contact.depth or 0.0)
+        target = float(getattr(contact, "target_depth", depth) or 0.0)
+        normal = getattr(contact, "behaviour_state", "NORMAL") == "NORMAL"
+        if target > limit:
+            if normal:  # remember where it wants to be
+                contact.wanted_depth = max(float(getattr(contact, "wanted_depth", None) or 0.0), target)
+            contact.target_depth = limit
+        if depth > limit:
+            if normal and getattr(contact, "wanted_depth", None) is None:
+                contact.wanted_depth = depth
+            contact.depth = limit if first else approach_value(depth, limit, rate)
+            continue
+        wanted = getattr(contact, "wanted_depth", None)
+        if wanted is None or not normal or getattr(contact, "hf_state", "IDLE") != "IDLE":
+            continue
+        goal = min(wanted, limit)
+        if depth < goal:
+            contact.depth = contact.target_depth = approach_value(depth, goal, rate)
+        if goal >= wanted and abs(float(contact.depth) - wanted) < 0.5:
+            contact.wanted_depth = None
 
 
 def approach_value(current, target, max_delta):
@@ -10239,6 +10460,7 @@ BLADE_COUNT_BY_PROFILE = {
     "Frigate": 5,
     "Carrier": 5,
     "Warship": 5,
+    "USV": 6,  # water-jet impeller
     "Kilo": 7,
     "Akula": 7,
     "Delta IV": 7,
@@ -10374,6 +10596,18 @@ def military_surface_acoustic_profile(contact_class, speed):
             scaled_tone(360, 101, speed, 18, "Reduction Gear", 4, 5),
             scaled_tone(720, 94, speed, 18, "Aux Machinery", 3, 6)
         ]
+    elif contact_class == "USV":
+        # A small uncrewed drone boat: a fast-revving petrol engine driving a water jet.
+        # Its tones climb with speed far more than a ship's do.
+        profile_name = "USV"
+        tones = [
+            scaled_tone(175, 100, speed, 35, "Engine", 4, 5, frequency_speed_strength=0.8),
+            scaled_tone(700, 98, speed, 35, "Propeller", 3, 6, frequency_speed_strength=0.8),
+            scaled_tone(1400, 86, speed, 35, "Jet Whine", 2, 6, frequency_speed_strength=0.8),
+        ]
+        if speed >= 12:
+            tones.append(scaled_tone(2600, 94, speed, 35, "Cavitation", 1, 6, frequency_speed_strength=0.4))
+        return profile_name, tones
     else:
         profile_name = "Warship"
         tones = [
@@ -10688,9 +10922,40 @@ def refresh_aishub_civilian_contacts(config_obj, force=False):
 # publishes GET /api/map/ships (see docs/website_ship_feed.md); vASW polls it in a
 # background thread and creates, moves and removes ships to match. While the feed
 # is live, surface ships cannot be added locally.
+# modvirtual.net rate-limits per IP (HTTP 429 with Retry-After). Every website request
+# (ships, subs, sub reports, HF) shares one pause, so one 429 quietens them all.
+website_host_pause_until = 0.0
+website_host_rate_hits = 0
+
+
+def website_host_paused():
+    return time.time() < website_host_pause_until
+
+
+def website_host_ok():
+    global website_host_rate_hits
+    website_host_rate_hits = 0
+
+
+def note_website_rate_limit(exc):
+    """Pause all website requests for as long as the website asks. Returns the seconds."""
+    global website_host_pause_until, website_host_rate_hits
+    website_host_rate_hits += 1
+    try:
+        wait = float(exc.headers.get("Retry-After", ""))
+    except (AttributeError, TypeError, ValueError):
+        wait = 30.0 * 2 ** min(website_host_rate_hits - 1, 4)
+    wait = max(10.0, min(wait, 900.0))
+    website_host_pause_until = max(website_host_pause_until, time.time() + wait)
+    return wait
+
+
 WEBSITE_SHIPS_DEFAULT_URL = "https://modvirtual.net/api/map/ships"
-WEBSITE_SHIPS_DEFAULT_INTERVAL = 5.0
-WEBSITE_SHIPS_MIN_INTERVAL = 2.0
+WEBSITE_SHIPS_DEFAULT_INTERVAL = 10.0
+WEBSITE_SHIPS_MIN_INTERVAL = 10.0  # the website rate-limits harder than this
+website_ships_backoff_until = 0.0  # set when the website says "too many requests"
+website_ships_rejected_token = None  # a token the website refused; not retried until it changes
+website_ships_rate_hits = 0
 WEBSITE_SHIPS_LIVE_SECONDS = 90.0
 WEBSITE_SHIPS_MAX_EXTRAPOLATE_SECONDS = 120.0
 website_ships_results = Queue()
@@ -10829,14 +11094,19 @@ def set_website_ship_source(enabled):
 # runs it, so it can evade and send HF, until staff change it on the website.
 # See docs/website_submarines.md.
 WEBSITE_SUBS_DEFAULT_URL = "https://modvirtual.net/api/map/subs"
-WEBSITE_SUBS_SECONDS = 5.0
+WEBSITE_SUBS_SECONDS = 10.0
 website_subs_results = Queue()
 website_subs_fetch_running = False
 website_subs_last_request = 0.0
+website_subs_backoff_until = 0.0  # set when the website says "too many requests"
+website_subs_rejected_token = ""  # a token the website refused; not retried until it changes
+website_subs_rate_hits = 0
 website_subs_connected = False
 website_subs_error = ""
 website_subs_clock_offset = 0.0  # website clock minus this computer's clock
 website_subs_session = 0  # a reply from before the last reset is ignored
+website_sub_reports = {"running": False, "last": 0.0, "wait_until": 0.0, "refused": False, "error": ""}
+website_sub_report_results = Queue()
 website_subs_state = {}  # website id -> {"stamp", "class", "contact"}
 
 
@@ -10858,6 +11128,7 @@ def website_subs_settings():
         section = {}
     return {
         "url": str(os.environ.get("VASW_SUB_FEED_URL") or section.get("url") or WEBSITE_SUBS_DEFAULT_URL).strip(),
+        "report_url": str(os.environ.get("VASW_SUB_REPORT_URL") or section.get("report_url") or "").strip(),
         "token": website_token("subs", "VASW_SUB_TOKEN", section),
     }
 
@@ -10874,6 +11145,7 @@ def website_subs_active():
 def clear_website_subs():
     global website_subs_connected, website_subs_error, website_subs_last_request
     global website_subs_session, website_subs_fetch_running
+    global website_subs_backoff_until, website_subs_rate_hits, website_subs_rejected_token
     for record in list(website_subs_state.values()):
         if record["contact"] in contacts:
             delete_contact(record["contact"], delete_rows=False)
@@ -10881,12 +11153,16 @@ def clear_website_subs():
     website_subs_connected = False
     website_subs_error = ""
     website_subs_last_request = 0.0
+    website_subs_backoff_until = 0.0
+    website_subs_rate_hits = 0
+    website_subs_rejected_token = ""
     website_subs_session += 1
     website_subs_fetch_running = False
+    website_sub_reports.update(running=False, last=0.0, wait_until=0.0, refused=False, error="")
 
 
 def _website_subs_fetch(url, token, session):
-    global website_subs_clock_offset
+    global website_subs_clock_offset, website_subs_backoff_until, website_subs_rate_hits, website_subs_rejected_token
     try:
         require_https(url)
         request = urllib.request.Request(url, headers={
@@ -10902,9 +11178,20 @@ def _website_subs_fetch(url, token, session):
             payload = json.loads(response.read().decode("utf-8"))
         if not isinstance(payload, dict) or not isinstance(payload.get("submarines"), list):
             raise ValueError("the reply has no submarine list")
+        website_host_ok()
         website_subs_results.put((session, payload["submarines"], ""))
     except urllib.error.HTTPError as exc:
-        reasons = {401: "wrong token", 403: "this token is not allowed", 404: "the website has no submarine page yet"}
+        if exc.code == 429:
+            # Too many requests: wait as long as the website asks, else back off 30s, 60s, 120s... (max 15 min).
+            wait = note_website_rate_limit(exc)
+            website_subs_results.put((session, None, f"the website is busy (too many requests), retrying in {int(wait)}s"))
+            return
+        if exc.code in (401, 403):
+            # Retrying a refused token only trips the website's rate limit, so stop until it is changed.
+            website_subs_rejected_token = token
+        reasons = {401: "wrong token, check it in Settings (not retrying until it changes)",
+                   403: "this token is not allowed (not retrying until it changes)",
+                   404: "the website has no submarine page yet"}
         website_subs_results.put((session, None, reasons.get(exc.code, f"the website returned HTTP {exc.code}")))
     except (urllib.error.URLError, TimeoutError, socket.timeout):
         website_subs_results.put((session, None, "can't reach the website"))
@@ -10989,6 +11276,11 @@ def place_website_sub(contact, sub):
     contact.commanded_speed = sub["speed"]
     contact.commanded_heading = sub["heading"]
     contact.depth = contact.target_depth = sub["depth"]
+    contact.wanted_depth = None
+    limit = sub_depth_limit(contact)
+    if limit is not None and sub["depth"] > limit:
+        contact.wanted_depth = sub["depth"]
+        contact.depth = contact.target_depth = limit
     contact.hf_ordered_depth = contact.vlf_depth = contact.hf_reply = contact.sea_route_request = None
     if getattr(contact, "hf_state", "IDLE") != "IDLE":
         hf_stop_transmission(contact)
@@ -11029,6 +11321,7 @@ def update_website_sub_routes():
         if plan:
             if player_is_submarine() and contact.track_number == ownship_control_contact_track:
                 contact.website_plan = None  # the player drives this one
+                contact.website_left = True
             elif not str(getattr(contact, "shadow_target_name", "") or "").strip():
                 follow_website_position(contact, plan)
                 continue
@@ -11084,7 +11377,83 @@ def read_website_sub(item):
         "route": read_website_route(item.get("route")),
         "loop": item.get("routeLoop") is True,
         "viewer": item.get("viewer") is True,  # anything else means: say nothing
+        "report": read_website_sub_report(item.get("report")),
     }
+
+
+def read_website_sub_report(report):
+    """The newest report any host sent for this sub (see docs/website_sub_reports.md), or None."""
+    if not isinstance(report, dict):
+        return None
+    sent = parse_feed_timestamp(report.get("sentAt"))
+    if sent is None:
+        return None
+    if report.get("inGame") is False:
+        return {"time": sent, "inGame": False}
+    lat_value = website_ship_number(report.get("latitude"), None, -90.0, 90.0)
+    lon_value = website_ship_number(report.get("longitude"), None, -180.0, 180.0)
+    if lat_value is None or lon_value is None:
+        return None
+    ordered = report.get("orderedDepth")
+    return {
+        "time": sent,
+        "inGame": True,
+        "lat": lat_value,
+        "lon": lon_value,
+        "heading": website_ship_number(report.get("heading"), 0.0) % 360.0,
+        "speed": website_ship_number(report.get("speed"), 0.0, 0.0, 60.0),
+        "depth": website_ship_number(report.get("depth"), 0.0, 0.0, 600.0),
+        "ordered": None if ordered is None else website_ship_number(ordered, None, 0.0, 600.0),
+        "onRoute": report.get("onWebsiteRoute") is not False,
+    }
+
+
+WEBSITE_SUB_RESUME_MAX_S = 6 * 3600.0  # older reports are ignored
+WEBSITE_SUB_RESUME_RUN_S = 1800.0  # moved on along its course for at most this long
+
+
+def website_sub_newer_report(sub):
+    """The report, if it was sent after staff last placed the sub and isn't too old."""
+    report = sub.get("report")
+    if not report:
+        return None
+    placed = parse_feed_timestamp(sub["stamp"])
+    if placed is not None and report["time"] <= placed:
+        return None
+    age = time.time() + website_subs_clock_offset - report["time"]
+    if age < -60 or age > WEBSITE_SUB_RESUME_MAX_S:
+        return None
+    return report
+
+
+def resume_website_sub(contact, sub):
+    """Carry on from what another host last reported: its course after an HF order, and its depth."""
+    report = website_sub_newer_report(sub)
+    if not report or not report["inGame"]:
+        return False
+    if report["ordered"] is not None:
+        contact.hf_ordered_depth = report["ordered"]
+        contact.depth = report["depth"]
+        contact.target_depth = report["ordered"]
+    if report["onRoute"]:
+        return report["ordered"] is not None
+    age = max(0.0, time.time() + website_subs_clock_offset - report["time"])
+    run_nm = report["speed"] * min(age, WEBSITE_SUB_RESUME_RUN_S) / 3600.0
+    position = destination_from_bearing(report["lat"], report["lon"], report["heading"], run_nm) if run_nm > 0.01 else (report["lat"], report["lon"])
+    set_contact_latlon(contact, *position)
+    contact.bearing = contact.desired_bearing = contact.commanded_heading = report["heading"]
+    contact.speed = contact.original_speed = contact.target_speed = contact.commanded_speed = report["speed"]
+    contact.depth = report["depth"]
+    contact.target_depth = report["ordered"] if report["ordered"] is not None else report["depth"]
+    contact.website_plan = None
+    contact.website_route = []
+    contact.website_left = True
+    contact.wanted_depth = None
+    limit = sub_depth_limit(contact)
+    if limit is not None and contact.depth > limit:
+        contact.wanted_depth = contact.target_depth
+        contact.depth = contact.target_depth = limit
+    return True
 
 
 def sync_website_subs(items):
@@ -11104,6 +11473,11 @@ def sync_website_subs(items):
         rebuild = record is None or record["class"] != sub["class"]
         if record is not None and record["contact"] not in contacts and not moved:
             continue  # sunk or deleted here; staff bring it back by placing it again
+        gone = website_sub_newer_report(sub)
+        if record is None and gone and not gone["inGame"]:
+            # Another host sank or deleted it after staff placed it.
+            website_subs_state[sub_id] = {"stamp": sub["stamp"], "class": sub["class"], "contact": None, "route": (tuple(sub["route"]), sub["loop"])}
+            continue
         contact = None if record is None or rebuild else record["contact"]
         if contact is None or contact not in contacts:
             if record is not None and record["contact"] in contacts:
@@ -11132,10 +11506,105 @@ def sync_website_subs(items):
             start_website_sub_route(contact, sub)
             if moved:
                 contact.behaviour_state = "NORMAL"
+                contact.website_left = False
                 contact.website_plan = website_sub_plan(sub)
                 if contact.website_plan:
                     follow_website_position(contact, contact.website_plan)
+                resume_website_sub(contact, sub)
         website_subs_state[sub_id] = {"stamp": sub["stamp"], "class": sub["class"], "contact": contact, "route": route_key}
+
+
+# --- Reporting subs back to the website ---
+# The host tells the website what each website sub is really doing, so the
+# website's map can show depth changes and HF orders. See docs/website_sub_reports.md.
+WEBSITE_SUB_REPORT_SECONDS = 15.0
+
+
+def website_sub_report_url(settings):
+    if settings["report_url"]:
+        return settings["report_url"]
+    return settings["url"].split("?")[0].rstrip("/") + "/state"
+
+
+def website_sub_report(sub_id, record):
+    """One sub as vASW has it now."""
+    contact = record["contact"]
+    if contact not in contacts:
+        return {"id": sub_id, "inGame": False}
+    ordered = getattr(contact, "hf_ordered_depth", None)
+    if ordered is None:
+        ordered = getattr(contact, "vlf_depth", None)
+    return {
+        "id": sub_id,
+        "inGame": True,
+        "latitude": round(float(contact.contact_lat), 5),
+        "longitude": round(float(contact.contact_long), 5),
+        "heading": round(float(contact.bearing or 0.0) % 360.0, 1),
+        "speed": round(float(contact.speed or 0.0), 1),
+        "depth": round(float(contact.depth or 0.0), 1),
+        "orderedDepth": None if ordered is None else round(float(ordered), 1),
+        "onWebsiteRoute": not getattr(contact, "website_left", False),
+        "evading": getattr(contact, "behaviour_state", "NORMAL") == "EVADING",
+        "radio": str(getattr(contact, "hf_state", "IDLE") or "IDLE").lower(),
+    }
+
+
+def _website_sub_report_send(url, token, body, session):
+    try:
+        require_https(url)
+        request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers={
+            "Content-Type": "application/json", "User-Agent": f"vASW/{APP_VERSION}", "Authorization": f"Bearer {token}"
+        })
+        with urllib.request.urlopen(request, timeout=10, context=https_context()) as response:
+            response.read()
+        website_host_ok()
+        website_sub_report_results.put((session, None))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            note_website_rate_limit(exc)
+        website_sub_report_results.put((session, exc.code))
+    except Exception as exc:
+        website_sub_report_results.put((session, str(exc) or type(exc).__name__))
+
+
+def report_website_subs(now):
+    """Host only: send every website sub's real state every few seconds."""
+    while not website_sub_report_results.empty():
+        session, problem = website_sub_report_results.get()
+        if session != website_subs_session:
+            continue
+        website_sub_reports["running"] = False
+        if problem in (401, 403):
+            # This token may read the subs but not report them. Normal for most members.
+            website_sub_reports["refused"] = True
+            print("Website submarines: this token can't send sub reports, so vASW won't try again")
+        elif problem == 429:
+            pass  # the shared website pause already covers this
+        elif problem == 404:
+            website_sub_reports["wait_until"] = now + 300.0  # the website hasn't added the page yet
+        elif problem is not None:
+            if problem != website_sub_reports["error"]:
+                print(f"Website submarine report failed: {problem}")
+            website_sub_reports["wait_until"] = now + 30.0
+        website_sub_reports["error"] = "" if problem is None else str(problem)
+    if multiplayer_role == "JOIN" or not website_subs_connected or not website_subs_state:
+        return
+    if (website_sub_reports["running"] or website_sub_reports["refused"] or now < website_sub_reports["wait_until"]
+            or website_host_paused()):
+        return
+    if now - website_sub_reports["last"] < WEBSITE_SUB_REPORT_SECONDS:
+        return
+    website_sub_reports.update(last=now, running=True)
+    settings = website_subs_settings()
+    at = datetime.datetime.fromtimestamp(now + website_subs_clock_offset, datetime.timezone.utc)
+    body = {
+        "sentAt": at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "submarines": [website_sub_report(sub_id, record) for sub_id, record in website_subs_state.items()],
+    }
+    Thread(
+        target=_website_sub_report_send,
+        args=(website_sub_report_url(settings), settings["token"], body, website_subs_session), daemon=True
+    ).start()
 
 
 def update_website_subs():
@@ -11164,15 +11633,19 @@ def update_website_subs():
             # Only count what this person may see; otherwise stay silent.
             notify(f"Website submarines: you can see {shown}", "ok", replaces="Website submarines")
     now = time.time()
-    if website_subs_fetch_running or now - website_subs_last_request < WEBSITE_SUBS_SECONDS:
+    report_website_subs(now)
+    if website_subs_fetch_running or now - website_subs_last_request < WEBSITE_SUBS_SECONDS or website_host_paused():
+        return
+    settings = website_subs_settings()
+    if settings["token"] == website_subs_rejected_token:
         return
     website_subs_last_request = now
     website_subs_fetch_running = True
-    settings = website_subs_settings()
     Thread(target=_website_subs_fetch, args=(settings["url"], settings["token"], website_subs_session), daemon=True).start()
 
 
 def _website_ships_fetch(url, token):
+    global website_ships_backoff_until, website_ships_rate_hits, website_ships_rejected_token
     try:
         headers = {"Accept": "application/json", "User-Agent": f"vASW/{APP_VERSION}"}
         if token:
@@ -11183,9 +11656,18 @@ def _website_ships_fetch(url, token):
         ships = payload.get("ships") if isinstance(payload, dict) else None
         if not isinstance(ships, list):
             raise ValueError("response has no 'ships' list")
+        website_host_ok()
         website_ships_results.put(("ok", payload, time.time()))
     except urllib.error.HTTPError as exc:
-        reason = "access denied, check the feed token" if exc.code in (401, 403) else f"the website returned HTTP {exc.code}"
+        if exc.code == 429:
+            # Wait as long as the website asks, else 30s, 60s, 120s... (max 15 min).
+            wait = note_website_rate_limit(exc)
+            website_ships_results.put(("error", f"the website is busy (too many requests), retrying in {int(wait)}s", time.time()))
+            return
+        if exc.code in (401, 403):
+            website_ships_rejected_token = token
+        reason = ("access denied, check the feed token (not retrying until it changes)"
+                  if exc.code in (401, 403) else f"the website returned HTTP {exc.code}")
         website_ships_results.put(("error", reason, time.time()))
     except urllib.error.URLError as exc:
         reason = exc.reason
@@ -11360,7 +11842,9 @@ def update_website_ships():
         return
     settings = website_ships_settings()
     now = time.time()
-    if now - website_ships_last_request < settings["interval"]:
+    if now - website_ships_last_request < settings["interval"] or website_host_paused():
+        return
+    if website_ships_rejected_token is not None and settings["token"] == website_ships_rejected_token:
         return
     website_ships_last_request = now
     website_ships_fetch_running = True
@@ -11943,11 +12427,13 @@ def difar_background_noise_db(freq_hz):
     return 10 * math.log10(sum(powers))
 
 
-def difar_received_db(source_db, distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0):
+def difar_received_db(source_db, distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, path=None):
+    """path is seabed_path() between the two ends, or None to leave the seabed out."""
     return (
         source_db -
         difar_transmission_loss(distance_nmi, freq_hz) -
-        environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m, receiver_depth_m)
+        environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m, receiver_depth_m, path["mean"] if path else None) -
+        seabed_path_loss(path, distance_nmi, freq_hz, source_depth_m, receiver_depth_m)
     )
 
 
@@ -12040,7 +12526,8 @@ def build_passive_difar_emitter_detection(source, source_lat, source_lon, sono_l
         return None
 
     distance_nm = haversine(source_lat, source_lon, sono_lat, sono_lon)
-    received_db = difar_received_db(source_db, distance_nm, freq_hz)
+    path = seabed_path(source_lat, source_lon, sono_lat, sono_lon)
+    received_db = difar_received_db(source_db, distance_nm, freq_hz, path=path)
     snr_db = received_db - difar_background_noise_db(freq_hz)
     if snr_db < DIFAR_MIN_SNR_DB:
         return None
@@ -12596,7 +13083,7 @@ def buoy_depth_m_for_ray(buoy):
         depth_ft = float(depth_value)
     except (TypeError, ValueError):
         depth_ft = 90.0
-    return max(0.0, depth_ft * 0.3048)
+    return buoy_depth_on_seabed(buoy, max(0.0, depth_ft * 0.3048))
 
 
 def world_distance_nm(start_world, end_world):
@@ -12636,9 +13123,20 @@ def sound_speed_at_depth_for_profile(profile, depth_m):
     return water_speed(profile or local_water(), depth_m)
 
 
-def trace_acoustic_ray(source_depth_m, angle_deg, range_nm, step_nm=0.04, profile=None):
+def bottom_at_range(bottom, range_nm):
+    """Water depth from a seabed_profile() list at a range along it."""
+    for (r0, d0), (r1, d1) in zip(bottom, bottom[1:]):
+        if range_nm <= r1:
+            share = 0.0 if r1 <= r0 else (range_nm - r0) / (r1 - r0)
+            return d0 + (d1 - d0) * max(0.0, min(1.0, share))
+    return bottom[-1][1]
+
+
+def trace_acoustic_ray(source_depth_m, angle_deg, range_nm, step_nm=0.04, profile=None, bottom=None):
     points = []
     max_depth = max(50.0, float(seabed_depth or 1000.0))
+    if bottom:
+        max_depth = max(5.0, bottom_at_range(bottom, 0.0))
     source_depth_m = max(0.0, min(float(source_depth_m or 0.0), max_depth))
     range_nm = max(0.1, float(range_nm or 0.1))
     c0 = max(1.0, sound_speed_at_depth_for_profile(profile, source_depth_m))
@@ -12654,6 +13152,10 @@ def trace_acoustic_ray(source_depth_m, angle_deg, range_nm, step_nm=0.04, profil
     step_nm = range_nm / steps
     step_m = step_nm * 1852.0
     for _ in range(steps):
+        if bottom:
+            max_depth = bottom_at_range(bottom, range_done + step_nm)
+            if max_depth < 2.0:
+                break  # it runs into land
         c_here = max(1.0, sound_speed_at_depth_for_profile(profile, depth_m))
         c_for_bend = max(1.0, c0 + (c_here - c0) * 7.0)
         cos_angle = horizontal_slowness * c_for_bend
@@ -12687,9 +13189,10 @@ def build_ray_trace_result_from_xbt(xbt_profile, target_world):
     target_lat, target_lon = pix_to_latlong(target_world.x, target_world.y)
     bearing_deg = haversine_bearing(source_lat, source_lon, target_lat, target_lon)
     source_depth_m = 0.0
+    bottom = seabed_profile(source_lat, source_lon, target_lat, target_lon)
     angles = [-32, -24, -16, -9, -4, 0, 4, 9, 16, 24, 32]
-    paths = [trace_acoustic_ray(source_depth_m, angle, range_nm, profile=xbt_profile) for angle in angles]
-    return {"source": source_world, "target": target_world, "range_nm": range_nm, "bearing": bearing_deg, "source_depth_m": source_depth_m, "paths": paths, "angles": angles, "axis_depth": xbt_profile.channel_axis, "layer_band": xbt_profile.layer_band(), "label": getattr(xbt_profile, "label", "XBT")}
+    paths = [trace_acoustic_ray(source_depth_m, angle, range_nm, profile=xbt_profile, bottom=bottom) for angle in angles]
+    return {"source": source_world, "target": target_world, "range_nm": range_nm, "bottom": bottom, "bearing": bearing_deg, "source_depth_m": source_depth_m, "paths": paths, "angles": angles, "axis_depth": xbt_profile.channel_axis, "layer_band": xbt_profile.layer_band(), "label": getattr(xbt_profile, "label", "XBT")}
 
 
 XBT_WAIT_TEXT = "Wait for the probe to finish."
@@ -12705,7 +13208,7 @@ def begin_ray_trace_selection():
         ray_trace_mode = "OFF"
         ray_trace_status_text = "Select/deploy an XBT first."
     elif not selected_profile.finished():
-        ray_trace_mode = "OFF"
+        ray_trace_mode = "WAIT"  # draw_xbt_panel() moves on when the probe is down
         ray_trace_status_text = XBT_WAIT_TEXT
     else:
         ray_trace_mode = "SELECT_POINT"
@@ -12761,6 +13264,10 @@ def draw_ray_trace_graph(surface, result, rect):
     surface.blit(title_font.render("RAY TRACE", True, TAC_TEXT), (rect.x + 8, rect.y + 4))
     range_nm = max(0.1, result.get("range_nm", 0.1))
     max_depth = max(50.0, float(seabed_depth or 1000.0))
+    bottom = result.get("bottom")
+    if bottom:
+        deepest = max(depth for _, depth in bottom)
+        max_depth = max(50.0, math.ceil(deepest * 1.1 / 50.0) * 50.0)
     for i in range(5):
         y = plot_rect.top + i / 4 * plot_rect.height
         pygame.draw.line(surface, grid, (plot_rect.left, y), (plot_rect.right, y), 1)
@@ -12772,8 +13279,9 @@ def draw_ray_trace_graph(surface, result, rect):
         range_label = tick_font.render(f"{i / 3 * range_nm:.1f}", True, text_colour)
         surface.blit(range_label, (x - range_label.get_width() // 2, plot_rect.bottom + 2))
     to_y = lambda depth: plot_rect.top + depth / max_depth * plot_rect.height
-    layer_top = to_y(sum(result["layer_band"]) / 2) - 8
-    surface.blit(tick_font.render("LAYER", True, text_colour), (plot_rect.left + 10, layer_top + 2))
+    if sum(result["layer_band"]) / 2 < max_depth:
+        layer_top = to_y(sum(result["layer_band"]) / 2) - 8
+        surface.blit(tick_font.render("LAYER", True, text_colour), (plot_rect.left + 10, layer_top + 2))
     for depth, colour, label in ((result.get("axis_depth", 0), (90, 180, 235), "DSC"),):
         if 0 <= depth <= max_depth:
             y = plot_rect.top + depth / max_depth * plot_rect.height
@@ -12788,6 +13296,11 @@ def draw_ray_trace_graph(surface, result, rect):
             points.append((x, y))
         if len(points) >= 2:
             pygame.draw.aalines(surface, ray_colours[index % len(ray_colours)], False, points)
+    if bottom:
+        ground = [(plot_rect.left + (range_point / range_nm) * plot_rect.width, to_y(min(depth, max_depth))) for range_point, depth in bottom]
+        pygame.draw.polygon(surface, (46, 40, 30), ground + [(plot_rect.right, plot_rect.bottom), (plot_rect.left, plot_rect.bottom)])
+        pygame.draw.lines(surface, (120, 100, 70), False, ground, 1)
+        surface.blit(tick_font.render("SEABED", True, (150, 128, 92)), (plot_rect.right - 60, plot_rect.bottom - 16))
     source_y = plot_rect.top + (result.get("source_depth_m", 0.0) / max_depth) * plot_rect.height
     pygame.draw.circle(surface, (0, 240, 120), (plot_rect.left, int(source_y)), 4)
 
@@ -12882,9 +13395,18 @@ def draw_xbt_panel(surface):
         draw_ray_trace_graph(surface, ray_trace_result, pygame.Rect(panel_rect.left + 456, panel_rect.top + 46, 460, 338))
     else:
         draw_xbt_readout(surface, profile, panel_rect.left + 692, top, 222, hover_depth)
+    global ray_trace_mode, ray_trace_status_text
+    if ray_trace_mode == "WAIT" and profile.finished():
+        ray_trace_mode = "SELECT_POINT"
+        ray_trace_status_text = f"{profile.label}: click raytrace endpoint."
     status = ray_trace_status_text
     if status == XBT_WAIT_TEXT and profile.finished():
         status = "Ready for a ray trace."
+    elif status == XBT_WAIT_TEXT:
+        left = (profile.probe_max - profile.probe_depth()) / xbt_fall_rate()
+        status = f"Probe at {profile.probe_depth():.0f} m of {profile.probe_max:.0f} m. Ray trace in {left:.0f} s."
+        if ray_trace_mode == "WAIT":
+            status += " Then click the end point."
     if ray_trace_result is not None and hover_depth is not None:
         status = f"{hover_depth:.0f} m: {profile.temp_at(hover_depth):.1f} C, {profile.speed_at(hover_depth):.1f} m/s"
     surface.blit(small.render(status, True, TAC_DIM), (panel_rect.left + 14, panel_rect.bottom - 22))
@@ -13154,10 +13676,100 @@ def shadow_slot_for_contact(contact, target):
     )
 
 
+# --- USV attack runs (training only: a hit is scored, nothing is damaged) ---
+USV_ATTACK_SPEED_KTS = 38.0
+USV_HIT_NM = 0.03  # about 55 m: alongside the target
+USV_ACCEL_KTS_S = 2.0
+USV_TURN_RATE_DPS = 10.0
+usv_hits = []  # newest last: {"id", "time", "usv", "target", "lat", "lon"}
+usv_spent = []  # USVs that have made their run, removed at the start of the next frame
+usv_hits_seen = set()  # hits already shown, so a joiner shows each once
+
+
+def contact_is_usv(contact):
+    return getattr(contact, "internal_type", "") == "Surface-Ship" and getattr(contact, "internal_class", "") == "USV"
+
+
+def command_usv_attack_run(contact, target):
+    """Steer at where the target will be, flat out. Score a hit when alongside."""
+    if getattr(contact, "usv_spent", False):
+        contact.commanded_speed = contact.target_speed = 0.0
+        return True
+    target_lat, target_lon = float(target.contact_lat), float(target.contact_long)
+    range_nm = haversine(contact.contact_lat, contact.contact_long, target_lat, target_lon)
+    closest = getattr(contact, "usv_closest_nm", None)
+    # Alongside, or it was close and has just gone past (a long frame can step over the target).
+    # Only the host (or a solo game) scores hits; joiners get them in the host's state.
+    if multiplayer_role != "JOIN" and (range_nm <= USV_HIT_NM or (closest is not None and closest < 0.12 and range_nm > closest + 0.005)):
+        score_usv_hit(contact, target)
+        return True
+    contact.usv_closest_nm = range_nm if closest is None else min(closest, range_nm)
+    speed = max(USV_ATTACK_SPEED_KTS, float(getattr(contact, "original_speed", 0.0) or 0.0))
+    target_speed = float(getattr(target, "speed", 0.0) or 0.0)
+    target_course = float(getattr(target, "bearing", 0.0) or 0.0)
+    aim = (target_lat, target_lon)
+    if target_speed > 0.1:
+        for _ in range(3):
+            hours = haversine(contact.contact_lat, contact.contact_long, *aim) / speed
+            aim = destination_from_bearing(target_lat, target_lon, target_course, target_speed * hours)
+    contact.commanded_heading = contact.desired_bearing = haversine_bearing(contact.contact_lat, contact.contact_long, *aim)
+    contact.commanded_speed = contact.target_speed = speed
+    minutes = range_nm / max(speed, float(getattr(contact, "speed", 0.0) or 0.0), 1.0) * 60.0
+    contact.shadow_status = f"Attack run on {getattr(target, 'name', '?')} {range_nm:.1f}NM ETA {minutes:.0f}m"
+    return True
+
+
+def score_usv_hit(contact, target, at=None):
+    """Training hit: tell everyone and show a splash. The target carries on unharmed; the USV is used up."""
+    contact.usv_spent = True
+    contact.speed = contact.commanded_speed = contact.target_speed = 0.0
+    lat_value, lon_value = at or (float(target.contact_lat), float(target.contact_long))
+    usv_name, target_name = str(getattr(contact, "name", "USV")), str(getattr(target, "name", "target"))
+    contact.shadow_status = f"Simulated hit on {target_name}"
+    target.usv_hits_taken = int(getattr(target, "usv_hits_taken", 0) or 0) + 1
+    hit = {"id": f"{MULTIPLAYER_ID}:{len(usv_hits)}:{usv_name}", "time": time.time(), "usv": usv_name,
+           "target": target_name, "lat": round(lat_value, 5), "lon": round(lon_value, 5)}
+    usv_hits.append(hit)
+    del usv_hits[:-20]
+    show_usv_hit(hit)
+    usv_spent.append(contact)
+
+
+def show_usv_hit(hit):
+    if hit["id"] in usv_hits_seen:
+        return
+    usv_hits_seen.add(hit["id"])
+    spawn_splash(pygame.Vector2(latlong_to_pix(hit["lat"], hit["lon"])))
+    try:
+        spawn_msfs_splash(hit["lat"], hit["lon"])
+    except Exception as exc:
+        print(f"USV hit splash skipped: {exc}")
+    notify(f"{hit['usv']}: simulated hit on {hit['target']} (training, no damage)", "warn")
+
+
+def remove_spent_usvs():
+    """Called before contacts move, so the list isn't changed while it's being walked."""
+    while usv_spent:
+        contact = usv_spent.pop()
+        if contact in contacts:
+            delete_contact(contact, delete_rows=False)
+
+
+def show_remote_usv_hits(packet):
+    for hit in packet.get("usv_hits", []) if isinstance(packet.get("usv_hits"), list) else []:
+        try:
+            show_usv_hit({"id": str(hit["id"]), "usv": str(hit["usv"])[:32], "target": str(hit["target"])[:32],
+                          "lat": float(hit["lat"]), "lon": float(hit["lon"])})
+        except (KeyError, TypeError, ValueError):
+            continue
+
+
 def command_contact_shadow_following(contact):
     target = contact_shadow_target(contact)
     if target is None:
         return False
+    if contact_is_usv(contact):
+        return command_usv_attack_run(contact, target)
     slot_lat, slot_lon = shadow_slot_for_contact(contact, target)
     range_to_slot_nm = haversine(contact.contact_lat, contact.contact_long, slot_lat, slot_lon)
     target_speed = max(0.0, float(getattr(target, "speed", getattr(contact, "speed", 0.0)) or 0.0))
@@ -13187,11 +13799,14 @@ def apply_shadow_command_dynamics(contact, dt_seconds):
     current_speed = max(0.0, float(getattr(contact, "speed", 0.0) or 0.0))
     target_speed = max(0.0, float(getattr(contact, "commanded_speed", current_speed) or 0.0))
     speed_rate = ship_command_accel_kts_s if target_speed > current_speed else ship_command_decel_kts_s
+    turn_rate = ship_command_turn_rate_dps
+    if contact_is_usv(contact):
+        speed_rate, turn_rate = USV_ACCEL_KTS_S, USV_TURN_RATE_DPS
     contact.speed = ship_approach_value(current_speed, target_speed, speed_rate * dt_seconds)
     contact.bearing = ship_approach_bearing(
         float(getattr(contact, "bearing", 0.0) or 0.0),
         float(getattr(contact, "commanded_heading", getattr(contact, "bearing", 0.0)) or 0.0),
-        ship_command_turn_rate_dps * dt_seconds
+        turn_rate * dt_seconds
     )
 
 
@@ -13826,11 +14441,14 @@ def handle_server_command(line):
         return
     lower = line.lower()
     if lower in ("help", "?"):
-        print("[SERVER] commands: hdg <contact> <000>, spd <contact> <kts>, stop <contact>, delete <contact>, <contact> shadow <target>, <contact> unshadow, save")
+        print("[SERVER] commands: hdg <contact> <000>, spd <contact> <kts>, stop <contact>, delete <contact>, <contact> shadow <target>, <usv> attack <target>, <contact> unshadow, save")
         return
     if lower == "save":
         save_all_live_contacts_to_config("manual save")
         return
+    if " attack " in lower and " shadow " not in lower:
+        line = line[:lower.index(" attack ")] + " shadow " + line[lower.index(" attack ") + len(" attack "):]
+        lower = line.lower()
     if " shadow " in lower:
         split_at = lower.index(" shadow ")
         source_name = line[:split_at].strip()
@@ -14036,7 +14654,11 @@ def update_ship_sub_ownship(dt_seconds):
         ownship_heading_rate_dps = delta / dt_seconds
     ownship_last_heading = previous_heading
     ownship_current_speed = approach_value(ownship_current_speed, ownship_commanded_speed, (0.8 if player_is_surface_ship() else 0.5) * max(0.0, dt_seconds))
-    ownship_current_depth = approach_value(ownship_current_depth, ownship_commanded_depth if player_is_submarine() else 0.0, 35.0 * max(0.0, dt_seconds))
+    depth_goal = ownship_commanded_depth if player_is_submarine() else 0.0
+    globals()["ownship_depth_limit"] = sub_depth_limit(contact) if player_is_submarine() else None
+    if ownship_depth_limit is not None and depth_goal > ownship_depth_limit:
+        depth_goal = ownship_depth_limit  # not into the seabed
+    ownship_current_depth = approach_value(ownship_current_depth, depth_goal, 35.0 * max(0.0, dt_seconds))
 
     contact.bearing = ownship_current_heading
     contact.speed = ownship_current_speed
@@ -14122,22 +14744,166 @@ def apply_search_offset_from_aircraft():
     generate_search_pattern()
 
 
+def search_pattern_settings():
+    """What made the current search, so it can be opened again and changed."""
+    return {
+        "heading": search_pattern_heading_entry.get_text(), "length": search_pattern_length_entry.get_text(),
+        "spacing": search_pattern_spacing_entry.get_text(), "count": search_pattern_count_entry.get_text(),
+        "buoy_spacing": search_pattern_buoy_spacing_entry.get_text(), "mode": search_pattern_anchor_mode,
+        "imported": search_pattern_imported,
+    }
+
+
 def save_search_pattern_reference():
     if not search_pattern_waypoints:
         search_pattern_status_label.set_text("No search to save.")
         return
-    search_pattern_saved_references.append({
+    reference = {
         "anchor": pygame.Vector2(search_pattern_anchor_world) if search_pattern_anchor_world is not None else None,
         "waypoints": [pygame.Vector2(point) for point in search_pattern_waypoints],
         "buoy_points": [pygame.Vector2(point) for point in search_pattern_buoy_points],
-        "label": f"REF {len(search_pattern_saved_references) + 1}"
-    })
-    search_pattern_status_label.set_text(f"Saved {len(search_pattern_saved_references)} radar ref.")
+        "settings": search_pattern_settings(),
+    }
+    if search_editing is not None and search_editing in search_pattern_saved_references:
+        same_route = [tuple(p) for p in search_editing["waypoints"]] == [tuple(p) for p in reference["waypoints"]]
+        if not same_route:
+            search_editing["progress"] = {"next": 0}  # a different route starts again
+        search_editing.update(reference)
+        search_pattern_status_label.set_text(f"{search_editing['label']} changed.")
+        stop_search_edit()
+        return
+    numbers = [int(ref["label"][4:]) for ref in search_pattern_saved_references if re.fullmatch(r"REF \d+", ref.get("label", ""))]
+    reference.update(label=f"REF {max(numbers, default=0) + 1}", progress={"next": 0})
+    search_pattern_saved_references.append(reference)
+    search_pattern_status_label.set_text(f"Saved {reference['label']}. See it in SEARCHES.")
 
 
 def clear_search_pattern_references():
-    search_pattern_saved_references.clear()
+    stop_search_edit()
+    search_pattern_saved_references[:] = [ref for ref in search_pattern_saved_references if ref.get("shared")]
     search_pattern_status_label.set_text("Cleared saved search refs.")
+
+
+def set_dropdown_choice(dropdown, value):
+    dropdown.selected_option = (value, value) if isinstance(dropdown.selected_option, tuple) else value
+    shown = getattr(getattr(dropdown, "current_state", None), "selected_option_button", None)
+    if shown is not None:
+        shown.set_text(value)
+
+
+def stop_search_edit():
+    global search_editing
+    search_editing = None
+    search_pattern_save_reference_button.set_text("SAVE REF")
+    search_pattern_title.set_text("Search Pattern")
+
+
+def edit_search_reference(reference):
+    """Open a saved search in the search panel. SAVE CHANGES puts it back."""
+    global search_pattern_anchor_world, search_pattern_waypoints, search_pattern_anchor_mode, search_pattern_imported, search_editing
+    settings = reference.get("settings") or {}
+    for entry, key in (
+        (search_pattern_heading_entry, "heading"), (search_pattern_length_entry, "length"),
+        (search_pattern_spacing_entry, "spacing"), (search_pattern_count_entry, "count"),
+        (search_pattern_buoy_spacing_entry, "buoy_spacing"),
+    ):
+        if key in settings:
+            entry.set_text(str(settings[key]))
+    if settings.get("mode") in ("START", "CENTER"):
+        search_pattern_anchor_mode = settings["mode"]
+        set_dropdown_choice(search_pattern_anchor_mode_dropdown, search_pattern_anchor_mode)
+    anchor = reference.get("anchor") or reference["waypoints"][0]
+    search_pattern_anchor_world = pygame.Vector2(anchor)
+    anchor_lat, anchor_lon = pix_to_latlong(anchor.x, anchor.y)
+    search_pattern_datum_lat_entry.set_text(f"{anchor_lat:.5f}")
+    search_pattern_datum_lon_entry.set_text(f"{anchor_lon:.5f}")
+    set_search_pattern_panel_visible(True)
+    if settings and not settings.get("imported"):
+        generate_search_pattern()
+    else:  # typed waypoints: keep them as they are
+        search_pattern_waypoints = [pygame.Vector2(point) for point in reference["waypoints"]]
+        search_pattern_imported = True
+        update_search_pattern_output()
+        refresh_search_pattern_buoy_points()
+    search_editing = reference
+    search_pattern_save_reference_button.set_text("SAVE CHANGES")
+    search_pattern_title.set_text(f"Search Pattern - {reference['label']}")
+    search_pattern_status_label.set_text(f"Editing {reference['label']}.")
+
+
+def delete_search_reference(reference):
+    if reference is search_editing:
+        stop_search_edit()
+    if reference in search_pattern_saved_references:
+        search_pattern_saved_references.remove(reference)
+
+
+def search_point_latlon(point):
+    return pix_to_latlong(point.x, point.y)
+
+
+def update_search_progress():
+    """Move each saved search on as the aircraft flies over its waypoints, in order."""
+    if not player_pos_known:
+        return
+    own_lat, own_lon = current_aircraft_latlon_for_search()
+    for reference in search_pattern_saved_references:
+        progress = reference.setdefault("progress", {"next": 0})
+        waypoints = reference.get("waypoints", [])
+        while progress["next"] < len(waypoints):
+            if haversine(own_lat, own_lon, *search_point_latlon(waypoints[progress["next"]])) > SEARCH_REACHED_NM:
+                break
+            progress["next"] += 1
+
+
+def search_buoys_laid(reference):
+    """Buoy points of the search with a buoy in the water near them."""
+    points = reference.get("buoy_points") or []
+    buoys = [search_point_latlon(pygame.Vector2(buoy.x, buoy.y)) for buoy in list(sono_array) + list(active_sono_array)]
+    laid = 0
+    for point in points:
+        point_lat, point_lon = search_point_latlon(point)
+        if any(haversine(point_lat, point_lon, *buoy) <= SEARCH_REACHED_NM for buoy in buoys):
+            laid += 1
+    return laid, len(points)
+
+
+def search_progress_text(reference):
+    """Two lines: what the search is, and how far through it the aircraft is."""
+    waypoints = reference.get("waypoints", [])
+    settings = reference.get("settings") or {}
+    if settings and not settings.get("imported"):
+        about = (
+            f"{settings.get('count', '?')} LEGS x {settings.get('length', '?')} NM, {settings.get('spacing', '?')} NM APART,"
+            f" HDG {settings.get('heading', '?')}"
+        )
+    else:
+        about = f"{len(waypoints)} WAYPOINTS"
+    if reference.get("shared"):
+        about += "  (HOST)"
+    done = reference.get("progress", {}).get("next", 0)
+    if not waypoints:
+        return about, "NO ROUTE", TAC_DIM
+    lengths = [
+        haversine(*search_point_latlon(a), *search_point_latlon(b)) for a, b in zip(waypoints, waypoints[1:])
+    ]
+    total = sum(lengths) or 1.0
+    own = current_aircraft_latlon_for_search() if player_pos_known else None
+    if done >= len(waypoints):
+        state, colour = "COMPLETE", TAC_GREEN
+    elif done == 0:
+        state, colour = "NOT STARTED", TAC_DIM
+        if own:
+            state += f"  START {haversine(*own, *search_point_latlon(waypoints[0])):.1f} NM"
+    else:
+        to_next = haversine(*own, *search_point_latlon(waypoints[done])) if own else lengths[done - 1]
+        flown = sum(lengths[:done - 1]) + max(0.0, lengths[done - 1] - to_next)
+        state = f"WP {done}/{len(waypoints)}  {100 * flown / total:.0f}%  NEXT WP{done + 1} {to_next:.1f} NM"
+        colour = TAC_AMBER
+    laid, buoys = search_buoys_laid(reference)
+    if buoys:
+        state += f"  BUOYS {laid}/{buoys}"
+    return about, state, colour
 
 
 def update_search_pattern_output():
@@ -14351,6 +15117,7 @@ def generate_search_pattern():
     spacing_nm = search_pattern_float(search_pattern_spacing_entry, 2.0, 0.1, 60.0)
     count = search_pattern_int(search_pattern_count_entry, 6, 2, 60)
 
+    globals()["search_pattern_imported"] = False
     if search_pattern_anchor_mode == "CENTER":
         search_pattern_waypoints = generate_parallel_sweep(anchor_lat, anchor_lon, heading_deg, leg_length_nm, spacing_nm, count)
     else:
@@ -14372,6 +15139,7 @@ def import_search_pattern_waypoints():
     set_search_anchor_from_latlon(imported_lat, imported_lon, "Imported")
     snap_delta = search_pattern_anchor_world - imported[0]
     search_pattern_waypoints = [pygame.Vector2(point) + snap_delta for point in imported]
+    globals()["search_pattern_imported"] = True
     update_search_pattern_output()
     refresh_search_pattern_buoy_points()
     search_pattern_status_label.set_text(f"Imported {len(imported)} pts, {len(search_pattern_buoy_points)} buoys.")
@@ -14418,6 +15186,7 @@ def copy_latlon_at_screen_pos(screen_pos):
 
 
 def open_search_pattern_panel(world_pos):
+    stop_search_edit()
     anchor_lat, anchor_lon = pix_to_latlong(world_pos.x, world_pos.y)
     set_search_anchor_from_latlon(anchor_lat, anchor_lon, "Datum")
     search_pattern_heading_entry.set_text(f"{int(round(hdg)) % 360:03d}")
@@ -14469,6 +15238,8 @@ def draw_search_pattern_route(surface, waypoints, anchor_world=None, colour=(130
 
 def draw_search_pattern(surface):
     for reference in search_pattern_saved_references:
+        if reference is search_editing:
+            continue  # the panel's copy is drawn instead
         draw_search_pattern_route(
             surface,
             reference["waypoints"],
@@ -14536,11 +15307,75 @@ def radar_point_from_world(world_pos, ownship_world_pos, center, pixels_per_nm, 
     return radar_point_from_latlon(target_lat, target_lon, own_lat, own_lon, center, pixels_per_nm, rotation_deg)
 
 
+# --- Multiplayer through the website (docs/website_multiplayer.md) ---
+MULTIPLAYER_RELAY_DEFAULT_URL = "https://modvirtual.net/api/mp/exchange"
+multiplayer_relay_problem = ""  # why the website isn't used this session
+
+
+def multiplayer_relay_settings():
+    cfg = globals().get("config", {})
+    section = cfg.get("multiplayer", {}) if isinstance(cfg, dict) else {}
+    if not isinstance(section, dict):
+        section = {}
+    transport = str(os.environ.get("VASW_MP_TRANSPORT") or section.get("transport") or "website").strip().lower()
+    room = str(os.environ.get("VASW_MP_ROOM") or section.get("room") or "MODV").strip().upper()
+    room = re.sub(r"[^A-Z0-9_-]", "", room)[:24] or "MODV"
+    return {
+        # An address given with --server-host means the player wants the old direct link.
+        "use": transport != "direct" and not MULTIPLAYER_SERVER_HOST,
+        "url": str(os.environ.get("VASW_MP_RELAY_URL") or section.get("relay_url") or MULTIPLAYER_RELAY_DEFAULT_URL).strip(),
+        "room": room,
+        "token": website_subs_settings()["token"] or website_ships_settings()["token"],
+    }
+
+
+def multiplayer_relay_identity():
+    """Read by the relay thread for every exchange."""
+    return {"callsign": MULTIPLAYER_CALLSIGN, "role": multiplayer_role}
+
+
+def multiplayer_on_website():
+    return isinstance(multiplayer_socket, web_relay.WebRelaySocket)
+
+
+def multiplayer_link_label():
+    if multiplayer_on_website():
+        return f"WEB ROOM {multiplayer_socket.room}" + ("" if multiplayer_socket.connected else " ...")
+    return "DIRECT" if MULTIPLAYER_SERVER_HOST else "LOCAL NETWORK"
+
+
+def multiplayer_relay_gave_up(reason):
+    """Go back to the local network for the rest of this session."""
+    global multiplayer_socket, multiplayer_relay_problem
+    multiplayer_relay_problem = reason
+    if multiplayer_socket is not None:
+        multiplayer_socket.close()
+    multiplayer_socket = None
+    print(f"[MP] website relay not used: {reason}")
+    if "notify" in globals():
+        notify(f"Multiplayer: {reason}. Using the local network instead.", "warn", replaces="Multiplayer link")
+
+
 def ensure_multiplayer_socket():
     global multiplayer_socket
 
     if multiplayer_socket is not None:
         return multiplayer_socket
+
+    relay = multiplayer_relay_settings()
+    if relay["use"] and not multiplayer_relay_problem:
+        if not relay["token"]:
+            multiplayer_relay_gave_up("no website token is set")
+        else:
+            try:
+                multiplayer_socket = web_relay.WebRelaySocket(
+                    relay["url"], relay["token"], relay["room"], MULTIPLAYER_ID,
+                    multiplayer_relay_identity, APP_VERSION, https_context()
+                )
+                print(f"[MP] multiplayer through the website, room {relay['room']}, as {MULTIPLAYER_CALLSIGN}")
+                return multiplayer_socket
+            except ValueError as exc:
+                multiplayer_relay_gave_up(str(exc))
 
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -14873,9 +15708,12 @@ def multiplayer_state_packet():
             if hasattr(contact, "tones") and not is_dicass_ping_contact(contact)
         ],
         "sonobuoys": [buoy_to_mp(buoy, "DIFAR") for buoy in sono_array],
+        "usv_hits": [hit for hit in usv_hits if time.time() - hit["time"] < 30.0],
         "active_sonobuoys": [buoy_to_mp(buoy, "DICASS") for buoy in active_sono_array],
         "torpedoes": [torpedo_to_mp(torpedo) for torpedo in torp_array],
-        "search_references": [search_reference_to_mp(reference) for reference in search_pattern_saved_references],
+        "search_references": [
+            search_reference_to_mp(reference) for reference in search_pattern_saved_references if not reference.get("shared")
+        ],
         # Only the newest, to keep the network packet small.
         "hf": hf_shared_transmissions(),
         "hf_orders": [[item["id"], item["status"]] for item in hf_order_queue[-30:]],
@@ -15244,6 +16082,7 @@ def apply_multiplayer_state(packet):
     global multiplayer_channel_assignments, player_channel_range
 
     old_channel_array = list(sono_channel_array)
+    show_remote_usv_hits(packet)
     assignments = packet.get("channel_assignments", {})
     if isinstance(assignments, dict):
         cleaned_assignments = {}
@@ -15413,12 +16252,14 @@ def apply_multiplayer_state(packet):
         except (TypeError, ValueError):
             continue
 
-    search_pattern_saved_references.clear()
+    old_progress = {ref["label"]: ref.get("progress") for ref in search_pattern_saved_references if ref.get("shared")}
+    search_pattern_saved_references[:] = [ref for ref in search_pattern_saved_references if not ref.get("shared")]
     for item in packet.get("search_references", []):
         try:
             anchor = item.get("anchor")
+            label = str(item.get("label", "REF"))
             search_pattern_saved_references.append({
-                "label": str(item.get("label", "REF")),
+                "label": label, "shared": True, "progress": old_progress.get(label) or {"next": 0},
                 "anchor": pygame.Vector2(anchor[0], anchor[1]) if anchor else None,
                 "waypoints": [pygame.Vector2(point[0], point[1]) for point in item.get("waypoints", [])]
             })
@@ -15511,6 +16352,18 @@ def update_multiplayer():
     sock = ensure_multiplayer_socket()
     if sock is None:
         return
+    if isinstance(sock, web_relay.WebRelaySocket):
+        if sock.failed:
+            multiplayer_relay_gave_up(sock.failed)
+            sock = ensure_multiplayer_socket()
+            if sock is None:
+                return
+        elif sock.host_taken and multiplayer_role == "HOST":
+            other = sock.host_taken
+            sock.host_taken = None
+            notify(f"{other} already hosts room {sock.room}. You've joined their game.", "warn", replaces="Multiplayer link")
+            set_multiplayer_role("JOIN")
+            return
 
     now = time.time()
     seed_direct_multiplayer_host()
@@ -15742,9 +16595,10 @@ def radar_terrain_cache_key(size, own_lat, own_lon, radar_range_nm, rotation_deg
 def draw_cached_radar_terrain(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg):
     global radar_terrain_cache
 
-    key = radar_terrain_cache_key(surface.get_size(), own_lat, own_lon, radar_range_nm, rotation_deg)
+    key = (radar_terrain_cache_key(surface.get_size(), own_lat, own_lon, radar_range_nm, rotation_deg), depth_lines_visible, depth_labels_visible)
     if radar_terrain_cache["key"] != key or radar_terrain_cache["surface"] is None:
         terrain_surface = pygame.Surface(surface.get_size(), pygame.SRCALPHA)
+        draw_radar_depth_lines(terrain_surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
         draw_radar_coastline(terrain_surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
         radar_terrain_cache = {
             "key": key,
@@ -16063,6 +16917,7 @@ def draw_radar_display(surface):
     radar_text_colour = TAC_DIM
 
     draw_cached_radar_terrain(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
+    draw_radar_danger_areas(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
 
     for ring in (0.25, 0.5, 0.75, 1.0):
         ring_radius = int(radar_radius * ring)
@@ -16572,6 +17427,7 @@ HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK")
 hf_results = Queue()
 hf_fetch_running = False
 hf_last_fetch = 0.0
+hf_rejected_token = [None]  # a token the website refused; not retried until it changes
 hf_website_settings = {}
 hf_last_error = ""
 hf_serial = random.randint(0, 899)
@@ -16693,8 +17549,15 @@ def _hf_fetch(url, token):
             payload = json.loads(response.read().decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("the reply is not a JSON object")
+        website_host_ok()
         hf_results.put((payload, ""))
     except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            wait = note_website_rate_limit(exc)
+            hf_results.put((None, f"the website is busy (too many requests), retrying in {int(wait)}s"))
+            return
+        if exc.code in (401, 403):
+            hf_rejected_token[0] = token
         reasons = {401: "wrong or missing HF token", 403: "wrong or missing HF token", 404: "the website has no HF page yet"}
         hf_results.put((None, reasons.get(exc.code, f"the website returned HTTP {exc.code}")))
     except Exception as exc:
@@ -16715,12 +17578,14 @@ def update_hf_settings():
     section = hf_config()
     if hf_fetch_running or multiplayer_role == "JOIN" or section.get("useWebsite", True) is False:
         return
-    if time.time() - hf_last_fetch < HF_FETCH_SECONDS:
+    if time.time() - hf_last_fetch < HF_FETCH_SECONDS or website_host_paused():
+        return
+    url = hf_url()
+    token = hf_token()
+    if hf_rejected_token[0] is not None and token == hf_rejected_token[0]:
         return
     hf_last_fetch = time.time()
     hf_fetch_running = True
-    url = hf_url()
-    token = hf_token()
     Thread(target=_hf_fetch, args=(url, token), daemon=True).start()
 
 
@@ -17038,6 +17903,7 @@ def hf_obey(contact, sub, orders):
     """Carry out received orders."""
     if any(key in orders for key in ("course", "proceed", "base", "speed")):
         contact.website_plan = None  # ordered away from the website's timing
+        contact.website_left = True
     if "course" in orders or "proceed" in orders or "base" in orders or orders.get("speed") == 0.0:
         contact.website_route = []
         contact.sea_route_request = None
@@ -17386,6 +18252,11 @@ def update_hf_submarines(dt_seconds):
 
         # A sub already ordered shallower than periscope depth stays there.
         goal = contact.hf_home_depth if state == "DIVING" else min(sub["periscopeDepthM"], contact.hf_home_depth)
+        limit = getattr(contact, "depth_limit", None)
+        if limit is not None and goal > limit:
+            if state == "DIVING":  # carry on down once the water is deep enough
+                contact.wanted_depth = max(float(getattr(contact, "wanted_depth", None) or 0.0), goal)
+            goal = limit
         if state == "DIVING" and threatened:
             # Escape manoeuvres control the depth; just make sure it is heading down.
             contact.target_depth = max(float(getattr(contact, "target_depth", 0.0) or 0.0), goal)
@@ -18197,11 +19068,324 @@ coast_levels = [
 coast_cache = {"key": None, "surface": None}
 
 
+# --- UK danger areas (openAIP) ---
+AREA_LINE = (138, 62, 58)
+danger_area_list = danger_areas.load()
+
+
+danger_area_names_visible = True
+# MAP OPT: a small menu at the top right of the map and radar. (label, setting)
+depth_lines_visible = True
+depth_labels_visible = True
+MAP_OPTIONS = (
+    ("DANGER AREAS", "danger_areas_visible"), ("AREA NAMES", "danger_area_names_visible"),
+    ("DEPTH LINES", "depth_lines_visible"), ("DEPTH NUMBERS", "depth_labels_visible"),
+)
+map_options_open = False
+searches_open = False
+SEARCH_ROW_H = 50
+map_options_hits = []  # (rect, action) rebuilt every frame
+
+
+def map_options_shown():
+    return (
+        not in_menu and display_mode in ("MAP", "RADAR") and sim_object_track is None and not search_pattern_panel.visible
+    )
+
+
+def searches_button_rect():
+    return map_options_button_rect().move(-96 - 6, 0)
+
+
+def draw_small_button(surface, rect, label, action, mouse, lit=False):
+    hovered = rect.collidepoint(mouse) or lit
+    pygame.draw.rect(surface, TAC_LINE if hovered else TAC_BAR, rect)
+    pygame.draw.rect(surface, TAC_BLUE if hovered else TAC_LINE, rect, width=1)
+    text = cached_sys_font(TAC_FONT, 13).render(label, True, TAC_TEXT)
+    surface.blit(text, text.get_rect(center=rect.center))
+    map_options_hits.append((rect, action))
+
+
+def draw_searches(surface, mouse):
+    """SEARCHES: each saved search, how far through it you are, and EDIT."""
+    button = searches_button_rect()
+    draw_small_button(
+        surface, button, "SEARCHES", lambda: globals().update(searches_open=not searches_open, map_options_open=False),
+        mouse, searches_open
+    )
+    if not searches_open:
+        return
+    small = cached_sys_font(TAC_FONT, 13)
+    rows = search_pattern_saved_references
+    fit = max(1, (canvas_height - TAC_STATUS_H - button.bottom - 60) // SEARCH_ROW_H)
+    panel = pygame.Rect(0, button.bottom + 4, 600, 34 + SEARCH_ROW_H * max(1, min(len(rows), fit)))
+    panel.right = map_options_button_rect().right
+    pygame.draw.rect(surface, TAC_PANEL, panel)
+    pygame.draw.rect(surface, TAC_LINE, panel, width=1)
+    map_options_hits.append((panel, lambda: None))
+    surface.blit(small.render("SAVED SEARCHES", True, TAC_DIM), (panel.x + 12, panel.y + 9))
+    if not rows:
+        surface.blit(small.render("None yet. Make a search, then press SAVE REF.", True, TAC_DIM), (panel.x + 12, panel.y + 40))
+        return
+    for index, reference in enumerate(rows[:fit]):
+        row = pygame.Rect(panel.x + 4, panel.y + 30 + index * SEARCH_ROW_H, panel.width - 8, SEARCH_ROW_H)
+        if index:
+            pygame.draw.line(surface, TAC_BAR, (row.x + 8, row.y), (row.right - 8, row.y))
+        about, state, colour = search_progress_text(reference)
+        surface.blit(cached_sys_font(TAC_FONT, 14, True).render(reference.get("label", "REF"), True, TAC_TEXT), (row.x + 8, row.y + 7))
+        surface.blit(small.render(about, True, TAC_DIM), (row.x + 80, row.y + 8))
+        surface.blit(small.render(state, True, colour), (row.x + 80, row.y + 27))
+        x = row.right - 8
+        buttons = [("DEL", lambda ref=reference: delete_search_reference(ref)),
+                   ("RESET", lambda ref=reference: ref.update(progress={"next": 0}))]
+        if not reference.get("shared"):
+            buttons.append(("EDIT", lambda ref=reference: (globals().update(searches_open=False), edit_search_reference(ref))))
+        for label, action in buttons:
+            rect = pygame.Rect(0, row.y + 6, 52, 22)
+            rect.right = x
+            x = rect.x - 4
+            draw_small_button(surface, rect, label, action, mouse)
+    if len(rows) > fit:
+        more = small.render(f"+{len(rows) - fit} MORE", True, TAC_DIM)
+        surface.blit(more, (panel.right - more.get_width() - 12, panel.y + 9))
+
+
+def map_options_button_rect():
+    return pygame.Rect(canvas_width - 12 - 96, TAC_BAR_H + 8, 96, 26)
+
+
+def toggle_map_option(name):
+    globals()[name] = not globals()[name]
+
+
+def draw_map_options(surface):
+    global map_options_open, searches_open
+    map_options_hits.clear()
+    if not map_options_shown():
+        map_options_open = searches_open = False
+        return
+    mouse = internal_mouse_pos(pygame.mouse.get_pos())
+    small = cached_sys_font(TAC_FONT, 13)
+    button = map_options_button_rect()
+    hovered = button.collidepoint(mouse) or map_options_open
+    pygame.draw.rect(surface, TAC_LINE if hovered else TAC_BAR, button)
+    pygame.draw.rect(surface, TAC_BLUE if hovered else TAC_LINE, button, width=1)
+    text = small.render("MAP OPT", True, TAC_TEXT)
+    surface.blit(text, text.get_rect(center=button.center))
+    map_options_hits.append((button, lambda: globals().update(map_options_open=not map_options_open, searches_open=False)))
+    draw_searches(surface, mouse)
+    if not map_options_open:
+        return
+    panel = pygame.Rect(0, button.bottom + 4, 200, 8 + 28 * len(MAP_OPTIONS))
+    panel.right = button.right
+    pygame.draw.rect(surface, TAC_PANEL, panel)
+    pygame.draw.rect(surface, TAC_LINE, panel, width=1)
+    map_options_hits.append((panel, lambda: None))  # a click on the panel's edge does nothing
+    for index, (label, name) in enumerate(MAP_OPTIONS):
+        row = pygame.Rect(panel.x + 4, panel.y + 4 + index * 28, panel.width - 8, 28)
+        if row.collidepoint(mouse):
+            pygame.draw.rect(surface, TAC_BAR, row)
+        box = pygame.Rect(row.x + 8, row.centery - 7, 14, 14)
+        pygame.draw.rect(surface, TAC_DIM, box, width=1)
+        on = globals()[name]
+        if on:
+            pygame.draw.rect(surface, TAC_GREEN, box.inflate(-6, -6))
+        surface.blit(small.render(label, True, TAC_TEXT if on else TAC_DIM), (box.right + 10, row.centery - 8))
+        map_options_hits.append((row, lambda n=name: toggle_map_option(n)))
+
+
+def map_options_hit(position):
+    return any(rect.collidepoint(position) for rect, _ in map_options_hits)
+
+
+def handle_map_options_event(event):
+    """Clicks on MAP OPT and its menu. A click anywhere else closes the menu."""
+    global map_options_open, searches_open
+    if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and (map_options_open or searches_open):
+        map_options_open = searches_open = False
+        return True
+    if event.type != pygame.MOUSEBUTTONDOWN or event.button not in (1, 3):
+        return False
+    position = internal_mouse_pos(event.pos)
+    for rect, action in reversed(map_options_hits):
+        if rect.collidepoint(position):
+            if event.button == 1:
+                action()
+            return True
+    if map_options_open or searches_open:
+        map_options_open = searches_open = False
+        return True
+    return False
+
+
+# --- Depth lines (NOAA ETOPO1, around the UK) ---
+DEPTH_FILE = os.path.join("assets", "uk_depth_contours.json")
+DEPTH_LINE = (30, 54, 96)
+DEPTH_TEXT = (84, 112, 158)
+
+
+def load_depth_lines():
+    try:
+        with open(DEPTH_FILE, encoding="utf-8") as f:
+            groups = json.load(f)["lines"]
+        lines = []
+        for depth, group in groups.items():
+            for points in group:
+                points = np.array(points, dtype=float)
+                if points.ndim != 2 or len(points) < 2:
+                    continue
+                world = np.column_stack(((points[:, 0] + 180) / 360 * 8000, (90 - points[:, 1]) / 180 * 4000))
+                lines.append({
+                    "depth": int(depth), "points": points, "world": world,
+                    "low": points.min(axis=0), "high": points.max(axis=0),
+                    "world_low": world.min(axis=0), "world_high": world.max(axis=0),
+                })
+        return lines
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"Depth lines were not loaded: {exc}")
+        return []
+
+
+depth_line_list = load_depth_lines()
+
+
+def draw_depth_labels(surface, spots, keep_out=None):
+    """Depth in metres on each line, left out where it would overlap another."""
+    label_font = cached_sys_font(TAC_FONT, 11)
+    placed = []
+    for depth, (x, y) in spots:
+        text = label_font.render(f"{depth}", True, DEPTH_TEXT)
+        rect = text.get_rect(center=(int(x), int(y))).inflate(4, 0)
+        if rect.collidelist(placed) >= 0 or (keep_out is not None and not keep_out(rect)):
+            continue
+        placed.append(rect.inflate(60, 30))
+        pygame.draw.rect(surface, TAC_SEA, rect)
+        surface.blit(text, (rect.x + 2, rect.y))
+
+
+def draw_map_depth_lines(surface, zoom, half, centre):
+    view = surface.get_rect()
+    spots = []
+    for line in depth_line_list:
+        low = (line["world_low"] - centre) * zoom + half
+        high = (line["world_high"] - centre) * zoom + half
+        if high[0] < 0 or high[1] < 0 or low[0] > view.width or low[1] > view.height:
+            continue
+        if max(high - low) < 4:
+            continue  # too small to see at this zoom
+        points = np.rint((line["world"] - centre) * zoom + half)
+        pygame.draw.lines(surface, DEPTH_LINE, False, points, 1)
+        if depth_labels_visible and max(high - low) > 120:
+            inside = np.nonzero((points[:, 0] > 20) & (points[:, 0] < view.width - 20) & (points[:, 1] > 20) & (points[:, 1] < view.height - 20))[0]
+            if len(inside):
+                spots.append((line["depth"], points[inside[len(inside) // 2]]))
+    draw_depth_labels(surface, spots)
+
+
+def draw_radar_depth_lines(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg):
+    if not depth_lines_visible or not depth_line_list:
+        return
+    near = [
+        line for line in depth_line_list
+        if line_bounds_near_radar((line["low"][1], line["high"][1], line["low"][0], line["high"][0]), own_lat, own_lon, radar_range_nm)
+    ]
+    if not near:
+        return
+    turn = math.radians(rotation_deg)
+    matrix = np.array(((math.cos(turn), -math.sin(turn)), (-math.sin(turn), -math.cos(turn)))) * pixels_per_nm
+    middle = np.array((center[0], center[1]))
+    sizes = [len(line["points"]) for line in near]
+    points = danger_areas.radar_points(np.vstack([line["points"] for line in near]), own_lat, own_lon) @ matrix.T
+    joins = np.cumsum(sizes)[:-1] - 1
+    starts, ends = danger_areas.clip_to_circle(points, radar_radius, joins)
+    for start, end in zip((starts + middle).tolist(), (ends + middle).tolist()):
+        pygame.draw.line(surface, DEPTH_LINE, start, end, 1)
+    if not depth_labels_visible:
+        return
+    spots = []
+    first = 0
+    for line, size in zip(near, sizes):
+        part = points[first:first + size]
+        first += size
+        inside = np.nonzero((part ** 2).sum(axis=1) < (radar_radius - 20) ** 2)[0]
+        if len(inside) > 2:
+            spots.append((line["depth"], part[inside[len(inside) // 2]] + middle))
+    draw_depth_labels(surface, spots)
+
+
+def draw_area_labels(surface, labels):
+    """Name and heights, left out where they would not fit or would overlap."""
+    label_font = cached_sys_font(TAC_FONT, 12)
+    if not danger_area_names_visible:
+        return
+    placed = []
+    for area, box in labels:
+        if box.width < 40 or box.height < 28:
+            continue
+        lines = [area["name"], area["limits"] + (" NOTAM" if area["notam"] else "")]
+        width = max(label_font.size(line)[0] for line in lines)
+        rect = pygame.Rect(0, 0, width, 28)
+        rect.center = box.center
+        if box.width < width or box.height < 28 or rect.collidelist(placed) >= 0:
+            continue
+        placed.append(rect)
+        for index, line in enumerate(lines):
+            surface.blit(label_font.render(line, True, TAC_RED), (rect.x, rect.y + index * 14))
+
+
+def draw_map_danger_areas(surface, zoom, half, centre):
+    view = surface.get_rect()
+    labels = []
+    for area in danger_area_list:
+        x0, y0 = latlong_to_pix(area["high"][1], area["low"][0])
+        x1, y1 = latlong_to_pix(area["low"][1], area["high"][0])
+        left, top = (x0 - centre[0]) * zoom + half[0], (y0 - centre[1]) * zoom + half[1]
+        right, bottom = (x1 - centre[0]) * zoom + half[0], (y1 - centre[1]) * zoom + half[1]
+        if right < 0 or bottom < 0 or left > view.width or top > view.height or max(right - left, bottom - top) < 3:
+            continue
+        if "world" not in area:
+            area["world"] = np.array([latlong_to_pix(p[1], p[0]) for p in area["points"]])
+        pygame.draw.lines(surface, AREA_LINE, False, np.rint((area["world"] - centre) * zoom + half), 1)
+        labels.append((area, pygame.Rect(left, top, right - left, bottom - top).clip(view)))
+    draw_area_labels(surface, labels)
+
+
+def draw_radar_danger_areas(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg):
+    if not danger_areas_visible:
+        return
+    labels = []
+    turn = math.radians(rotation_deg)
+    matrix = np.array(((math.cos(turn), -math.sin(turn)), (-math.sin(turn), -math.cos(turn)))) * pixels_per_nm
+    middle = np.array((center[0], center[1]))
+    near = []
+    for area in danger_area_list:
+        lon = own_lon + 360 if area["high"][0] > 180 and own_lon < 0 else own_lon
+        bounds = (area["low"][1], area["high"][1], area["low"][0], area["high"][0])
+        if line_bounds_near_radar(bounds, own_lat, lon, radar_range_nm):
+            near.append(area)
+    if not near:
+        return
+    # All the areas at once: much quicker than one at a time.
+    sizes = [len(area["points"]) for area in near]
+    points = danger_areas.radar_points(np.vstack([area["points"] for area in near]), own_lat, own_lon) @ matrix.T
+    joins = np.cumsum(sizes)[:-1] - 1  # from one area to the next: not a real line
+    starts, ends = danger_areas.clip_to_circle(points, radar_radius, joins)
+    for start, end in zip((starts + middle).tolist(), (ends + middle).tolist()):
+        pygame.draw.line(surface, AREA_LINE, start, end, 1)
+    first = np.concatenate(([0], joins + 1))
+    far = np.maximum.reduceat((points ** 2).sum(axis=1), first)
+    low, high = np.minimum.reduceat(points, first) + middle, np.maximum.reduceat(points, first) + middle
+    for index in np.nonzero(far <= radar_radius ** 2)[0]:  # all of it is on the scope
+        corner, size = low[index], high[index] - low[index]
+        labels.append((near[index], pygame.Rect(corner[0], corner[1], size[0], size[1])))
+    draw_area_labels(surface, labels)
+
+
 def draw_map_background(surface):
     """Coast outlines only, placed by the same calculation as every symbol."""
     zoom = float(map_layer.zoom)
     size = surface.get_size()
-    key = (size, zoom, map_centre_x, map_centre_y)
+    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible)
     if coast_cache["key"] != key:
         if coast_cache["surface"] is None or coast_cache["surface"].get_size() != size:
             coast_cache["surface"] = pygame.Surface(size).convert()
@@ -18209,10 +19393,14 @@ def draw_map_background(surface):
         layer.fill(TAC_SEA)
         half = np.array(size, dtype=float) / 2
         centre = np.array((map_centre_x, map_centre_y), dtype=float)
+        if depth_lines_visible:
+            draw_map_depth_lines(layer, zoom, half, centre)
         chunks, low, high = next(level for limit, level in coast_levels if zoom <= limit)
         visible = np.all((high >= centre - half / zoom) & (low <= centre + half / zoom), axis=1)
         for index in np.nonzero(visible)[0]:
             pygame.draw.lines(layer, TAC_COAST, False, np.rint((chunks[index] - centre) * zoom + half), 1)
+        if danger_areas_visible:
+            draw_map_danger_areas(layer, zoom, half, centre)
         coast_cache["key"] = key
     surface.blit(coast_cache["surface"], (0, 0))
 
@@ -18300,7 +19488,10 @@ def draw_game_bars(surface):
         if player_is_ship_or_sub():
             parts.append(f"SPD {ownship_current_speed:.1f}KT")
         if player_is_submarine():
-            parts.append(f"DEPTH {ownship_current_depth:.0f}")
+            text = f"DEPTH {ownship_current_depth:.0f}"
+            if ownship_depth_limit is not None and ownship_commanded_depth > ownship_depth_limit:
+                text += f" (SEABED: MAX {ownship_depth_limit:.0f})"
+            parts.append(text)
         if not player_is_ship_or_sub():
             parts.append(f"ALT {float(alt or 0):.0f}")
     cursor = internal_mouse_pos(pygame.mouse.get_pos())
@@ -18309,13 +19500,29 @@ def draw_game_bars(surface):
         if world is not None:
             cur_lat, cur_lon = pix_to_latlong(world.x, world.y)
             text = f"CUR {cur_lat:.3f} {cur_lon:.3f}"
+            water = sea_depth_at(cur_lat, cur_lon)
+            if water:
+                text += f"  SEA {water:.0f}M"
             if lat is not None and long is not None:
                 text += (
                     f"  BRG {haversine_bearing(float(lat), float(long), cur_lat, cur_lon) % 360:03.0f}"
                     f"  RNG {haversine(float(lat), float(long), cur_lat, cur_lon):.1f}NM"
                 )
             parts.append(text)
-    surface.blit(bar_font.render("   ".join(parts), True, TAC_DIM), (strip.x + 12, strip.y + 5))
+            if danger_areas_visible:
+                inside = danger_areas.areas_at(danger_area_list, cur_lat, cur_lon)
+                lines = [danger_areas.describe(area) for area in inside[:4]]
+                if len(inside) > 4:
+                    lines.append(f"+{len(inside) - 4} AREAS")
+                for index, line in enumerate(reversed(lines)):
+                    rendered = bar_font.render(line, True, TAC_RED)
+                    surface.blit(rendered, (strip.right - rendered.get_width() - 12, strip.y - 18 * (index + 1)))
+    room = strip.width - 24
+    if display_mode in ("MAP", "RADAR") and danger_areas_visible and danger_area_list:
+        credit = bar_font.render("AREAS: openAIP", True, TAC_DIM)  # openAIP asks to be named
+        surface.blit(credit, (strip.right - credit.get_width() - 12, strip.y + 5))
+        room -= credit.get_width() + 20
+    surface.blit(bar_font.render("   ".join(parts), True, TAC_DIM), (strip.x + 12, strip.y + 5), (0, 0, room, strip.height))
 
 
 layout_game_bars()
@@ -18626,6 +19833,7 @@ def run_ship_injector():
         update_website_ships()
         update_website_subs()
         apply_ship_source_filter()
+        remove_spent_usvs()
         for contact in contacts:
             if getattr(contact, "internal_type", "") != "Surface-Ship":
                 continue
@@ -18862,6 +20070,8 @@ while running:
         elif model_browser_visible and handle_native_model_browser_event(event):
             continue
         elif sim_object_track is not None and handle_sim_object_event(event):
+            continue
+        elif not in_menu and display_mode in ("MAP", "RADAR") and handle_map_options_event(event):
             continue
         elif not in_menu and display_mode in HF_MODES and handle_hf_tab_event(event):
             continue
@@ -20183,6 +21393,7 @@ while running:
         player_pos = pygame.Vector2(float(lat),float(long))
         player_pos_known = True
         update_auto_buoy_system()
+        update_search_progress()
         update_permanent_ownship_sonar()
         update_manual_deck_lock()
         
@@ -20269,6 +21480,7 @@ while running:
         slot.disable_slot_ui()
     map_overlay_surface.fill((0,0,0,0))
 
+    remove_spent_usvs()
     for contact in contacts:
         if not hasattr(contact, "pos") or not hasattr(contact, "tones"):
             continue
@@ -20284,6 +21496,7 @@ while running:
     update_website_sub_routes()
     update_submarine_reactions(dt)
     update_hf_submarines(dt)
+    update_seabed_depths(dt)
 
     for torpedo in torp_array:
         torpedo.update(dt, contacts, draw_map=(display_mode == "MAP"))
@@ -20354,11 +21567,13 @@ while running:
             dist = haversine(contact_latlong[0],contact_latlong[1],pix_to_latlong(active_sono.x,active_sono.y)[0],pix_to_latlong(active_sono.x,active_sono.y)[1])
             contact_depth = float(getattr(contact, "depth", 0) or 0)
             active_depth = buoy_depth_m(active_sono)
-            two_way_loss = 2.0 * difar_transmission_loss(dist, current_freq_khz)
-            layer_loss = environmental_acoustic_loss(dist, current_freq_khz, contact_depth, active_depth)
+            active_lat, active_lon = pix_to_latlong(active_sono.x, active_sono.y)
+            path = seabed_path(contact_latlong[0], contact_latlong[1], active_lat, active_lon)
+            two_way_loss = 2.0 * (difar_transmission_loss(dist, current_freq_khz) + seabed_path_loss(path, dist, current_freq_khz, contact_depth, active_depth))
+            layer_loss = environmental_acoustic_loss(dist, current_freq_khz, contact_depth, active_depth, path["mean"] if path else None)
             target_strength_db = 18.0 if contact_is_submarine(contact) else 10.0
             echo_db = source_db + target_strength_db - two_way_loss - layer_loss
-            clutter_db = bottom_clutter_db(dist, active_depth, current_freq_khz)
+            clutter_db = bottom_clutter_db(dist, active_depth, current_freq_khz, sea_depth_at(active_lat, active_lon) or None)
             contact.active_echo_db = echo_db
             contact.active_clutter_db = clutter_db
             if transmitting and dist < 5 and echo_db >= clutter_db + 3.0:
@@ -20382,13 +21597,15 @@ while running:
                 if is_dicass_ping_contact(contact) or not getattr(contact, "tones", None):
                     continue
                 dist = haversine(contact.contact_lat, contact.contact_long, sono_lat, sono_lon)
+                path = seabed_path(contact.contact_lat, contact.contact_long, sono_lat, sono_lon)
                 for tone in contact.tones:
                     received_db = difar_received_db(
                         tone.db,
                         dist,
                         tone.freq,
                         getattr(contact, "depth", 0),
-                        buoy_depth_m(sono)
+                        buoy_depth_m(sono),
+                        path
                     )
                     received_snr = received_db - difar_background_noise_db(tone.freq)
                     if received_snr < DIFAR_MIN_SNR_DB:
@@ -20542,6 +21759,7 @@ while running:
     draw_model_browser_overlay(internal_surface)
     draw_sim_object_picker(internal_surface)
     draw_notifications(internal_surface)
+    draw_map_options(internal_surface)
 
     # In game the canvas fills the window; the menu may be letterboxed.
     view = display_viewport_rect.clip(screen.get_rect())

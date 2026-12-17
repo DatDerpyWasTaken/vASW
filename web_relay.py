@@ -14,8 +14,9 @@ import urllib.parse
 import urllib.request
 from collections import deque
 
-POLL_SECONDS = 0.25
+POLL_SECONDS = 0.5  # the game state changes once a second, so twice a second is plenty
 RETRY_SECONDS = 2.0
+BUSY_GIVE_UP = 3  # "too many requests" this many times in a row: stop using the website
 GIVE_UP_SECONDS = 20.0  # never reached the website in this long: give up
 MAX_PACKET_BYTES = 256 * 1024
 MAX_BODY_BYTES = 900 * 1024
@@ -47,6 +48,7 @@ class WebRelaySocket:
         self.last_ok = 0.0
         self.last_error = ""
         self.closed = False
+        self.busy_count = 0
         self.started = time.time()
         self.thread = threading.Thread(target=self._run, name="vASW web relay", daemon=True)
         self.thread.start()
@@ -124,6 +126,11 @@ class WebRelaySocket:
             while len(self.incoming) > 2000:
                 self.incoming.popleft()
 
+    def _sleep(self, seconds):
+        end = time.time() + seconds
+        while not self.closed and time.time() < end:
+            time.sleep(min(0.25, end - time.time()))
+
     def _run(self):
         batch = []
         while not self.closed:
@@ -133,6 +140,7 @@ class WebRelaySocket:
                 self._take_reply(self._exchange(batch))
                 batch = []
                 self.connected = True
+                self.busy_count = 0
                 self.last_ok = time.time()
                 wait = POLL_SECONDS
             except urllib.error.HTTPError as exc:
@@ -145,6 +153,21 @@ class WebRelaySocket:
                 elif exc.code == 413:
                     wait = POLL_SECONDS
                     continue
+                elif exc.code == 429:
+                    # Wait as long as the website asks (else 5, 10, 20 s). Never keep knocking:
+                    # the website may block this computer for its ship and sub feeds too.
+                    self.busy_count += 1
+                    if self.busy_count >= BUSY_GIVE_UP:
+                        self.failed = "the website is limiting multiplayer requests"
+                    else:
+                        try:
+                            wait = float(exc.headers.get("Retry-After", ""))
+                        except (TypeError, ValueError, AttributeError):
+                            wait = 5.0 * 2 ** (self.busy_count - 1)
+                        wait = max(2.0, min(wait, 300.0))
+                        self.last_error = f"HTTP 429, waiting {int(wait)} s"
+                        self._sleep(wait)
+                        continue
                 if self.failed:
                     self.closed = True
                     return

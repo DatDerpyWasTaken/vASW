@@ -191,7 +191,7 @@ DIFAR_DETECTION_UPDATE_INTERVAL_SEC = 0.20
 DIFAR_HIDDEN_DETECTION_UPDATE_INTERVAL_SEC = 1.50
 DIFAR_DETECTION_UPDATE_JITTER_SEC = 0.45
 SOUND_SPEED_MPS = 1500.0
-APP_VERSION = "0.3.9"
+APP_VERSION = "0.3.10"
 GITHUB_OWNER = "DatDerpyWasTaken"
 GITHUB_REPO = "vASW"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -601,16 +601,18 @@ def seafront_titles_for_category(internal_type, internal_class):
     return same_type or list(titles)
 
 
-def random_gaist_civilian_model_title(model_library=MODEL_LIBRARY_AUTO):
+def random_gaist_civilian_model_title(model_library=MODEL_LIBRARY_AUTO, seed=None):
+    """A civilian model. With a seed (the track number) every player gets the same one."""
     global gaist_civilian_model_titles
 
+    rng = random.Random(seed) if seed is not None else random
     model_library = normalize_model_library(model_library)
     if model_library == MODEL_LIBRARY_SEAFRONT:
-        library_titles = seafront_titles_for_category("Surface-Ship", "Civilian")
-        return random.choice(library_titles) if library_titles else ""
+        library_titles = sorted(seafront_titles_for_category("Surface-Ship", "Civilian"))
+        return rng.choice(library_titles) if library_titles else ""
     if model_library not in (MODEL_LIBRARY_AUTO, MODEL_LIBRARY_ALL):
-        library_titles = discovered_model_titles_for_library(model_library)
-        return random.choice(library_titles) if library_titles else ""
+        library_titles = sorted(discovered_model_titles_for_library(model_library))
+        return rng.choice(library_titles) if library_titles else ""
 
     configured_titles = gaist_model_config.get("civilian_models", [])
     if isinstance(configured_titles, str):
@@ -620,13 +622,13 @@ def random_gaist_civilian_model_title(model_library=MODEL_LIBRARY_AUTO):
         if title and not title.startswith("REPLACE_WITH_")
     ]
     if configured_titles:
-        return random.choice(configured_titles)
+        return rng.choice(configured_titles)
 
     if gaist_civilian_model_titles is None:
         gaist_civilian_model_titles = discover_gaist_civilian_model_titles()
 
     if gaist_civilian_model_titles:
-        return random.choice(gaist_civilian_model_titles)
+        return rng.choice(sorted(gaist_civilian_model_titles))
 
     return gaist_model_config.get("default", "")
 
@@ -834,7 +836,9 @@ def gaist_model_title_for_contact(contact):
     model_library = normalize_model_library(getattr(contact, "model_library", MODEL_LIBRARY_AUTO))
     if contact_type == "Surface-Ship" and contact_class == "Civilian":
         if not getattr(contact, "gaist_model_title", ""):
-            contact.gaist_model_title = random_gaist_civilian_model_title(model_library)
+            contact.gaist_model_title = random_gaist_civilian_model_title(
+                model_library, seed=int(getattr(contact, "track_number", 0) or 0)
+            )
         model_title = contact.gaist_model_title
     else:
         model_title = ""
@@ -9994,7 +9998,13 @@ class Contact:
         self.contact_rect = pygame.Rect(0, 0, 32, 32)
 
 
+        # Track numbers are how ships are found everywhere (MSFS, orders, multiplayer), so never reuse one.
+        in_use = {getattr(other, "track_number", None) for other in globals().get("contacts", [])}
         self.track_number = random.randint(1, 9999)
+        for _ in range(50):
+            if self.track_number not in in_use:
+                break
+            self.track_number = random.randint(1, 9999)
     def __iter__(self):
         return iter(self.tones)
 
@@ -14985,7 +14995,7 @@ def dispatch_search_pattern_launch_action(action):
         if sock is None or multiplayer_host_seen is None:
             return False
         try:
-            send_multiplayer_payload(sock, json.dumps(action).encode("utf-8"), "launch request")
+            send_multiplayer_action_payload(sock, json.dumps(action).encode("utf-8"), "launch request")
             return True
         except OSError as exc:
             print(f"[MP] auto buoy launch request failed: {exc}")
@@ -15449,6 +15459,52 @@ def multiplayer_packet_targets(include_peers=False):
     return unique_targets
 
 
+MULTIPLAYER_ACTION_REPEATS = (0.4, 1.0)  # extra copies of an action, seconds after the first
+multiplayer_action_resends = []  # [when, payload, description]
+multiplayer_seen_actions = {}  # (sender, action id) -> when it arrived
+
+
+def send_multiplayer_action_payload(sock, payload, description):
+    """A player's order to the host. One lost UDP packet would lose the order, so a
+    host that ignores repeats gets it three times."""
+    if not (multiplayer_host_seen or {}).get("dedupe_actions"):
+        return send_multiplayer_payload(sock, payload, description)
+    packet = json.loads(payload.decode("utf-8"))
+    packet["action_id"] = uuid.uuid4().hex[:12]
+    payload = json.dumps(packet).encode("utf-8")
+    now = time.time()
+    multiplayer_action_resends.extend([now + delay, payload, description] for delay in MULTIPLAYER_ACTION_REPEATS)
+    return send_multiplayer_payload(sock, payload, description)
+
+
+def send_due_multiplayer_action_resends(sock):
+    now = time.time()
+    due = [item for item in multiplayer_action_resends if item[0] <= now]
+    if not due:
+        return
+    multiplayer_action_resends[:] = [item for item in multiplayer_action_resends if item[0] > now]
+    for _, payload, description in due:
+        try:
+            send_multiplayer_payload(sock, payload, description)
+        except OSError:
+            pass
+
+
+def multiplayer_action_already_seen(packet, now):
+    action_id = packet.get("action_id")
+    if not action_id:
+        return False
+    key = (str(packet.get("id")), str(action_id))
+    if key in multiplayer_seen_actions:
+        return True
+    multiplayer_seen_actions[key] = now
+    if len(multiplayer_seen_actions) > 2000:
+        for old_key, seen_at in list(multiplayer_seen_actions.items()):
+            if now - seen_at > 60.0:
+                multiplayer_seen_actions.pop(old_key, None)
+    return False
+
+
 def send_multiplayer_payload(sock, payload, description="packet", include_peers=False):
     sent = False
     last_error = None
@@ -15487,17 +15543,19 @@ def multiplayer_host_packet():
         "aircraft_type": MULTIPLAYER_AIRCRAFT_TYPE,
         "role": multiplayer_role,
         "password_required": multiplayer_role == "SERVER",
+        "dedupe_actions": True,  # this host ignores repeated actions, so joiners may resend them
         "timestamp": time.time()
     }
 
 
 def tone_to_mp(tone):
+    # Rounded: full-precision floats nearly doubled the size of the state packet.
     return {
-        "freq": float(getattr(tone, "freq", 0.0)),
-        "db": float(getattr(tone, "db", 0.0)),
+        "freq": round(float(getattr(tone, "freq", 0.0)), 3),
+        "db": round(float(getattr(tone, "db", 0.0)), 2),
         "label": str(getattr(tone, "label", "Tone")),
         "harmonics": int(getattr(tone, "harmonics", 1)),
-        "harmonic_drop": float(getattr(tone, "harmonic_drop", 6.0))
+        "harmonic_drop": round(float(getattr(tone, "harmonic_drop", 6.0)), 2)
     }
 
 
@@ -15505,11 +15563,11 @@ def contact_to_mp(contact):
     return {
         "track_number": int(getattr(contact, "track_number", 0) or 0),
         "name": str(getattr(contact, "name", "Contact")),
-        "lat": float(getattr(contact, "contact_lat", 0.0)),
-        "lon": float(getattr(contact, "contact_long", 0.0)),
-        "speed": float(getattr(contact, "speed", 0.0)),
-        "depth": float(getattr(contact, "depth", 0.0)),
-        "bearing": float(getattr(contact, "bearing", 0.0)),
+        "lat": round(float(getattr(contact, "contact_lat", 0.0)), 6),
+        "lon": round(float(getattr(contact, "contact_long", 0.0)), 6),
+        "speed": round(float(getattr(contact, "speed", 0.0)), 2),
+        "depth": round(float(getattr(contact, "depth", 0.0)), 1),
+        "bearing": round(float(getattr(contact, "bearing", 0.0)), 2),
         "detected": bool(getattr(contact, "detected", False)),
         "surfaced": bool(getattr(contact, "surfaced", False)),
         "broadcasting": bool(getattr(contact, "broadcasting", False)),
@@ -15525,9 +15583,16 @@ def contact_to_mp(contact):
         "route_index": int(getattr(contact, "route_index", 0) or 0),
         "route_active": bool(getattr(contact, "route_active", False)),
         "route_status": str(getattr(contact, "route_status", "No route")),
+        "commanded_heading": round(float(getattr(contact, "commanded_heading", getattr(contact, "bearing", 0.0)) or 0.0), 2),
+        "commanded_speed": round(float(getattr(contact, "commanded_speed", getattr(contact, "speed", 0.0)) or 0.0), 2),
         "tones": [tone_to_mp(tone) for tone in getattr(contact, "tones", [])],
         "mp_source_id": str(getattr(contact, "mp_source_id", "")),
-        "mp_source_track": int(getattr(contact, "mp_source_track", getattr(contact, "track_number", 0)) or 0)
+        "mp_source_track": int(getattr(contact, "mp_source_track", getattr(contact, "track_number", 0)) or 0),
+        # So every player's sim shows the same model for this ship.
+        "model": str(getattr(contact, "gaist_model_title", "") or ""),
+        "model_library": str(getattr(contact, "model_library", "") or ""),
+        "team": str(getattr(contact, "team", "") or ""),
+        "country": str(getattr(contact, "country", "") or "")
     }
 
 
@@ -15571,6 +15636,64 @@ def contact_from_mp_item(item, preserve_track=True):
         contact.route_active = bool(item.get("route_active", getattr(contact, "route_active", False)))
         contact.route_status = str(item.get("route_status", getattr(contact, "route_status", "No route")))
     return contact
+
+
+multiplayer_known_models = {"time": -1e9, "titles": set()}
+
+
+def multiplayer_model_usable(title):
+    """Does this computer know the model the host picked? Refreshed once a minute."""
+    now = time.time()
+    if now - multiplayer_known_models["time"] > 60.0:
+        multiplayer_known_models["time"] = now
+        titles = set()
+        try:
+            titles.update(model_titles_for_library(MODEL_LIBRARY_ALL))
+        except Exception as exc:
+            print(f"[MP] model list failed: {exc}")
+        titles.update(title for title, _ in installed_sim_objects)
+        multiplayer_known_models["titles"] = titles
+    return title in multiplayer_known_models["titles"] or resolve_gaist_model_title(title) in multiplayer_known_models["titles"]
+
+
+def contact_from_state_item(item, previous=None):
+    """A contact from the host's state. `previous` is this player's copy of it, if any."""
+    if not isinstance(item, dict):
+        raise TypeError("contact is not an object")
+    contact = contact_from_mp_item(item)
+    contact.mp_from_server = True
+    contact.surfaced = bool(item.get("surfaced", False))
+    contact.team = str(item.get("team") or getattr(previous, "team", "") or "Neutral")
+    contact.country = str(item.get("country") or getattr(previous, "country", "") or "Unknown")
+    contact.model_library = normalize_model_library(item.get("model_library") or MODEL_LIBRARY_AUTO)
+    if "commanded_heading" in item:
+        contact.commanded_heading = contact.desired_bearing = float(item["commanded_heading"]) % 360.0
+        contact.commanded_speed = contact.target_speed = max(0.0, float(item.get("commanded_speed", contact.speed)))
+    model = str(item.get("model") or "")
+    if model and multiplayer_model_usable(model):
+        contact.gaist_model_title = model
+    elif previous is not None:
+        contact.gaist_model_title = getattr(previous, "gaist_model_title", "")
+    if previous is not None:
+        # Things this player set on their own copy.
+        contact.bearing_lines_hidden = getattr(previous, "bearing_lines_hidden", False)
+    return contact
+
+
+def mp_contact_key(contact):
+    """Track number and name: a track number alone can belong to two contacts."""
+    return (int(getattr(contact, "track_number", 0) or 0), str(getattr(contact, "name", "Contact")))
+
+
+def repoint_multiplayer_selection(new_by_key):
+    """Joiners rebuild contacts from each state; keep the selection on the same contact."""
+    global selected_contact, torpedo_designated_contact
+    if selected_contact is not None and selected_contact not in contacts:
+        replacement = new_by_key.get(mp_contact_key(selected_contact))
+        if replacement is not None:
+            selected_contact = replacement
+    if torpedo_designated_contact is not None and torpedo_designated_contact not in contacts:
+        torpedo_designated_contact = new_by_key.get(mp_contact_key(torpedo_designated_contact))
 
 
 def local_contacts_for_contribution():
@@ -15723,6 +15846,87 @@ def search_reference_to_mp(reference):
     }
 
 
+MULTIPLAYER_STATE_MAX_BYTES = 60000  # UDP can't carry more than 65507; old versions need one packet
+MULTIPLAYER_STATE_PART_BYTES = 16000
+multiplayer_state_seq = 0
+
+
+def multiplayer_state_payloads():
+    """The state as one packet, or split into parts when it's too big for one."""
+    global multiplayer_state_seq
+    packet = multiplayer_state_packet()
+    whole = json.dumps(packet).encode("utf-8")
+    if len(whole) <= MULTIPLAYER_STATE_MAX_BYTES:
+        return [whole]
+    items = packet["contacts"]
+    chunks, chunk, size = [], [], 0
+    for item in items:
+        item_size = len(json.dumps(item)) + 2
+        if chunk and size + item_size > MULTIPLAYER_STATE_PART_BYTES:
+            chunks.append(chunk)
+            chunk, size = [], 0
+        chunk.append(item)
+        size += item_size
+    chunks.append(chunk)
+    multiplayer_state_seq += 1
+    packet["contacts"] = chunks[0]
+    packet["contact_tracks"] = [item["track_number"] for item in items]
+    packet["state_seq"] = multiplayer_state_seq
+    payloads = [json.dumps(packet).encode("utf-8")]
+    for index, chunk in enumerate(chunks[1:], 1):
+        payloads.append(json.dumps({
+            "kind": "vASW-state-part", "id": MULTIPLAYER_ID, "state_seq": multiplayer_state_seq,
+            "part": index, "parts": len(chunks), "contacts": chunk, "timestamp": time.time()
+        }).encode("utf-8"))
+    return payloads
+
+
+def multiplayer_players_for_state():
+    now = time.time()
+    return [
+        {key: peer.get(key) for key in ("id", "callsign", "aircraft_type", "player_type", "team", "lat", "lon", "hdg", "alt", "depth", "speed")}
+        | {"age": round(max(0.0, now - float(peer.get("last_seen", now))), 1)}
+        for peer in multiplayer_peers.values()
+    ]
+
+
+def apply_multiplayer_state_players(packet):
+    """Other players the host can see. Over a server address that's the only way to see them."""
+    players = packet.get("players")
+    if not isinstance(players, list):
+        return
+    now = time.time()
+    for item in players:
+        try:
+            peer_id = str(item["id"])
+            if peer_id == MULTIPLAYER_ID:
+                continue
+            existing = multiplayer_peers.get(peer_id)
+            if existing is not None and not existing.get("via_host") and now - existing.get("last_seen", 0) < 2.0:
+                continue  # we hear this player directly, which is fresher
+            peer = {
+                "id": peer_id,
+                "callsign": str(item.get("callsign", "MP"))[:16],
+                "aircraft_type": str(item.get("aircraft_type", "ASW"))[:8],
+                "player_type": str(item.get("player_type", "Aircraft"))[:12],
+                "team": str(item.get("team", "BLUFOR"))[:12],
+                "lat": float(item["lat"]), "lon": float(item["lon"]),
+                "hdg": float(item.get("hdg", 0) or 0), "alt": float(item.get("alt", 0) or 0),
+                "depth": float(item.get("depth", 0) or 0), "speed": float(item.get("speed", 0) or 0),
+                "addr": "", "via_host": True,
+                "last_seen": now - min(5.0, max(0.0, float(item.get("age", 0) or 0))),
+            }
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if not (math.isfinite(peer["lat"]) and math.isfinite(peer["lon"]) and -90 <= peer["lat"] <= 90 and -180 <= peer["lon"] <= 180
+                and all(math.isfinite(peer[key]) for key in ("hdg", "alt", "depth", "speed"))):
+            continue
+        if peer_id not in multiplayer_peers:
+            print(f"[MP] saw {peer['player_type'].lower()} {peer['callsign']} through the host")
+        multiplayer_recently_lost_peers.pop(peer_id, None)
+        multiplayer_peers[peer_id] = peer
+
+
 def multiplayer_state_packet():
     update_multiplayer_channel_assignments()
     return {
@@ -15737,6 +15941,7 @@ def multiplayer_state_packet():
         ],
         "sonobuoys": [buoy_to_mp(buoy, "DIFAR") for buoy in sono_array],
         "usv_hits": [hit for hit in usv_hits if time.time() - hit["time"] < 30.0],
+        "players": multiplayer_players_for_state(),
         "active_sonobuoys": [buoy_to_mp(buoy, "DICASS") for buoy in active_sono_array],
         "torpedoes": [torpedo_to_mp(torpedo) for torpedo in torp_array],
         "search_references": [
@@ -16052,7 +16257,7 @@ def send_multiplayer_contact_command(command, contact=None, **payload):
     if multiplayer_contact_password:
         packet["password"] = multiplayer_contact_password
     try:
-        send_multiplayer_payload(sock, json.dumps(packet).encode("utf-8"), "contact command")
+        send_multiplayer_action_payload(sock, json.dumps(packet).encode("utf-8"), "contact command")
         return True
     except OSError as exc:
         print(f"[MP] contact command failed: {exc}")
@@ -16097,7 +16302,7 @@ def send_multiplayer_launch_request():
         "timestamp": time.time()
     }
     try:
-        send_multiplayer_payload(sock, json.dumps(action).encode("utf-8"), "launch request")
+        send_multiplayer_action_payload(sock, json.dumps(action).encode("utf-8"), "launch request")
         print(f"[MP] requested host launch: {sono_selection}")
         return True
     except OSError as exc:
@@ -16111,6 +16316,7 @@ def apply_multiplayer_state(packet):
 
     old_channel_array = list(sono_channel_array)
     show_remote_usv_hits(packet)
+    apply_multiplayer_state_players(packet)
     assignments = packet.get("channel_assignments", {})
     if isinstance(assignments, dict):
         cleaned_assignments = {}
@@ -16138,51 +16344,33 @@ def apply_multiplayer_state(packet):
         int(active_sono.channel): active_sono for active_sono in active_sono_array
         if is_numeric_channel(getattr(active_sono, "channel", None))
     }
+    old_by_key = {mp_contact_key(contact): contact for contact in contacts}
     rebuilt_contacts = []
-    for item in packet.get("contacts", []):
+    for item in packet.get("contacts", []) if isinstance(packet.get("contacts"), list) else []:
         try:
-            tones = [
-                Tone(
-                    freq=float(tone.get("freq", 0.0)),
-                    db=float(tone.get("db", 0.0)),
-                    label=str(tone.get("label", "Tone")),
-                    harmonics=int(tone.get("harmonics", 1)),
-                    harmonic_drop=float(tone.get("harmonic_drop", 6.0))
-                )
-                for tone in item.get("tones", [])
-            ]
-            contact = Contact(
-                name=str(item.get("name", "Contact")),
-                tones=tones,
-                contact_lat=float(item.get("lat", 0.0)),
-                contact_long=float(item.get("lon", 0.0)),
-                speed=float(item.get("speed", 0.0)),
-                depth=float(item.get("depth", 0.0)),
-                bearing=float(item.get("bearing", 0.0))
-            )
-            contact.track_number = int(item.get("track_number", contact.track_number))
-            contact.detected = bool(item.get("detected", False))
-            contact.broadcasting = bool(item.get("broadcasting", False))
-            contact.internal_type = str(item.get("internal_type", "Unknown"))
-            contact.internal_class = str(item.get("internal_class", "Unknown"))
-            contact.classification_type = str(item.get("classification_type", "Unknown"))
-            contact.classification_class = str(item.get("classification_class", "Unknown"))
-            contact.identity_status = str(item.get("identity_status", "P"))
-            contact.operator_classified = bool(item.get("operator_classified", False))
-            route_config = item.get("route")
-            if route_config is not None and configure_ship_route(contact, route_config, now=float(item.get("timestamp", time.time()) or time.time())):
-                contact.route_index = int(item.get("route_index", getattr(contact, "route_index", 0)) or 0)
-                contact.route_active = bool(item.get("route_active", getattr(contact, "route_active", False)))
-                contact.route_status = str(item.get("route_status", getattr(contact, "route_status", "No route")))
-            contact.mp_from_server = True
-            contact.source = str(item.get("source", "") or "")
-            contact.surfaced = bool(item.get("surfaced", False))
-            contact.mp_source_id = str(item.get("mp_source_id", ""))
-            contact.mp_source_track = int(item.get("mp_source_track", item.get("track_number", contact.track_number)) or 0)
-            rebuilt_contacts.append(contact)
-        except (TypeError, ValueError):
+            previous = old_by_key.get((int(item.get("track_number", 0) or 0), str(item.get("name", "Contact")))) if isinstance(item, dict) else None
+            rebuilt_contacts.append(contact_from_state_item(item, previous))
+        except (AttributeError, TypeError, ValueError):
             continue
+    # A big state comes in parts: the main packet lists every track, and the
+    # contacts that didn't fit follow in "vASW-state-part" packets.
+    global multiplayer_state_tracks
+    tracks = packet.get("contact_tracks")
+    if isinstance(tracks, list):
+        order = {}
+        for index, track in enumerate(tracks):
+            try:
+                order.setdefault(int(track), index)
+            except (TypeError, ValueError):
+                continue
+        multiplayer_state_tracks = order
+        have = {mp_contact_key(contact) for contact in rebuilt_contacts}
+        rebuilt_contacts += [contact for key, contact in old_by_key.items() if key[0] in order and key not in have]
+        rebuilt_contacts.sort(key=lambda contact: order.get(int(getattr(contact, "track_number", 0) or 0), 1 << 30))
+    else:
+        multiplayer_state_tracks = None
     contacts = rebuilt_contacts
+    repoint_multiplayer_selection({mp_contact_key(contact): contact for contact in contacts})
     for key, status_list in (("hf_orders", hf_order_status), ("vlf", vlf_status)):
         order_states = packet.get(key, [])
         for pair in order_states if isinstance(order_states, list) else []:
@@ -16304,6 +16492,30 @@ def apply_multiplayer_state(packet):
     update_multiplayer_channel_assignments()
 
 
+multiplayer_state_tracks = None  # track -> order, from the host's last state; None when it isn't split
+
+
+def apply_multiplayer_state_part(packet):
+    """Contacts that didn't fit in the main state packet."""
+    global contacts
+    if multiplayer_state_tracks is None:
+        return
+    items = packet.get("contacts")
+    if not isinstance(items, list):
+        return
+    by_key = {mp_contact_key(contact): contact for contact in contacts}
+    for item in items:
+        try:
+            key = (int(item.get("track_number", 0) or 0), str(item.get("name", "Contact")))
+            if key[0] not in multiplayer_state_tracks:
+                continue
+            by_key[key] = contact_from_state_item(item, by_key.get(key))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    contacts = sorted(by_key.values(), key=lambda contact: multiplayer_state_tracks.get(int(getattr(contact, "track_number", 0) or 0), 1 << 30))
+    repoint_multiplayer_selection(by_key)
+
+
 def multiplayer_altitude_label(altitude_ft):
     try:
         altitude_ft = float(altitude_ft)
@@ -16394,6 +16606,7 @@ def update_multiplayer():
             return
 
     now = time.time()
+    send_due_multiplayer_action_resends(sock)
     seed_direct_multiplayer_host()
     if multiplayer_is_host_role() and now - multiplayer_last_host_broadcast >= MULTIPLAYER_BROADCAST_INTERVAL:
         multiplayer_last_host_broadcast = now
@@ -16422,8 +16635,8 @@ def update_multiplayer():
     if multiplayer_is_host_role() and now - multiplayer_last_state_broadcast >= MULTIPLAYER_STATE_BROADCAST_INTERVAL:
         multiplayer_last_state_broadcast = now
         try:
-            payload = json.dumps(multiplayer_state_packet()).encode("utf-8")
-            send_multiplayer_payload(sock, payload, "multiplayer packet", include_peers=True)
+            for payload in multiplayer_state_payloads():
+                send_multiplayer_payload(sock, payload, "multiplayer packet", include_peers=True)
         except OSError as exc:
             print(f"[MP] state sync failed: {exc}")
 
@@ -16440,77 +16653,130 @@ def update_multiplayer():
             packet = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-
-        if packet.get("id") == MULTIPLAYER_ID:
+        if not isinstance(packet, dict) or packet.get("id") == MULTIPLAYER_ID:
             continue
-
-        if packet.get("kind") == "vASW-action":
-            if multiplayer_is_host_role() and packet.get("action") == "launch":
-                apply_multiplayer_launch_action(packet)
-            elif multiplayer_is_host_role() and packet.get("action") == "contacts":
-                apply_multiplayer_contact_contribution(packet)
-            elif multiplayer_is_host_role() and packet.get("action") == "hf_order":
-                apply_multiplayer_hf_order(packet)
-            elif multiplayer_is_host_role() and packet.get("action") == "vlf":
-                apply_multiplayer_vlf(packet)
-            elif multiplayer_is_host_role() and packet.get("action") == "contact_command":
-                apply_multiplayer_contact_command(packet)
-            continue
-
-        if packet.get("kind") == "vASW-host" or packet.get("role") == "HOST":
-            host = {
-                "id": str(packet.get("id")),
-                "callsign": str(packet.get("callsign", "HOST")),
-                "aircraft_type": str(packet.get("aircraft_type", "ASW")),
-                "password_required": bool(packet.get("password_required", packet.get("role") == "SERVER")),
-                "addr": addr[0],
-                "last_seen": now
-            }
-            first_host_seen = multiplayer_host_seen is None or multiplayer_host_seen.get("id") != host["id"]
-            multiplayer_host_seen = host
-            if first_host_seen and multiplayer_role == "JOIN":
-                print(f"[MP] host available: {host['callsign']} from {host['addr']}")
-            sync_multiplayer_menu_status()
-
-        if packet.get("kind") not in ("vASW-aircraft", "vASW-peer"):
-            if (
-                packet.get("kind") == "vASW-state" and
-                multiplayer_role == "JOIN" and
-                multiplayer_host_seen is not None and
-                str(packet.get("id")) == str(multiplayer_host_seen.get("id")) and
-                multiplayer_can_join_server()
-            ):
-                apply_multiplayer_state(packet)
-            continue
-
         try:
-            peer = {
-                "id": str(packet.get("id")),
-                "callsign": str(packet.get("callsign", "MP")),
-                "aircraft_type": str(packet.get("aircraft_type", "ASW")),
-                "player_type": str(packet.get("player_type", "Aircraft")),
-                "team": str(packet.get("team", "BLUFOR")),
-                "lat": float(packet["lat"]),
-                "lon": float(packet["lon"]),
-                "hdg": float(packet.get("hdg", 0)),
-                "alt": float(packet.get("alt", 0)),
-                "depth": float(packet.get("depth", 0)),
-                "speed": float(packet.get("speed", 0)),
-                "addr": addr[0],
-                "last_seen": now
-            }
-        except (KeyError, TypeError, ValueError):
-            continue
+            handle_multiplayer_packet(packet, addr, now)
+        except Exception as exc:
+            # A bad packet (or one from a different version) must not stop the game.
+            if multiplayer_bad_packets.get(str(packet.get("kind")), 0) < 3:
+                print(f"[MP] ignored a bad {packet.get('kind')} packet from {addr[0]}: {exc!r}")
+            multiplayer_bad_packets[str(packet.get("kind"))] = multiplayer_bad_packets.get(str(packet.get("kind")), 0) + 1
 
-        multiplayer_recently_lost_peers.pop(peer["id"], None)
-        first_seen = peer["id"] not in multiplayer_peers
-        multiplayer_peers[peer["id"]] = peer
-        if first_seen:
-            print(f"[MP] saw {peer.get('player_type', 'Aircraft').lower()} {peer['callsign']} from {peer['addr']}")
-            if multiplayer_is_host_role():
-                update_multiplayer_channel_assignments()
-                multiplayer_last_state_broadcast = 0.0
+    finish_multiplayer_update(now)
 
+
+multiplayer_bad_packets = {}
+multiplayer_rival_hosts = set()
+
+
+def handle_multiplayer_packet(packet, addr, now):
+    global multiplayer_host_seen, multiplayer_last_state_broadcast
+    if packet.get("kind") == "vASW-action":
+        if multiplayer_action_already_seen(packet, now):
+            return
+        if multiplayer_is_host_role() and packet.get("action") == "launch":
+            apply_multiplayer_launch_action(packet)
+        elif multiplayer_is_host_role() and packet.get("action") == "contacts":
+            apply_multiplayer_contact_contribution(packet)
+        elif multiplayer_is_host_role() and packet.get("action") == "hf_order":
+            apply_multiplayer_hf_order(packet)
+        elif multiplayer_is_host_role() and packet.get("action") == "vlf":
+            apply_multiplayer_vlf(packet)
+        elif multiplayer_is_host_role() and packet.get("action") == "contact_command":
+            apply_multiplayer_contact_command(packet)
+        return
+
+    if packet.get("kind") == "vASW-host" or packet.get("role") == "HOST":
+        host = {
+            "id": str(packet.get("id")),
+            "callsign": str(packet.get("callsign", "HOST")),
+            "aircraft_type": str(packet.get("aircraft_type", "ASW")),
+            "password_required": bool(packet.get("password_required", packet.get("role") == "SERVER")),
+            # The host's own position packets don't say it; keep what its beacon said.
+            "dedupe_actions": bool(packet.get("dedupe_actions") or (
+                multiplayer_host_seen is not None and multiplayer_host_seen.get("id") == str(packet.get("id"))
+                and multiplayer_host_seen.get("dedupe_actions")
+            )),
+            "addr": addr[0],
+            "last_seen": now
+        }
+        first_host_seen = multiplayer_host_seen is None or multiplayer_host_seen.get("id") != host["id"]
+        rival = False
+        if multiplayer_is_host_role():
+            # Two hosts on one network make two games; say so once.
+            rival = True
+            if host["id"] not in multiplayer_rival_hosts:
+                multiplayer_rival_hosts.add(host["id"])
+                notify(f"{host['callsign']} is also hosting on this network. Players will only join one of you.", "warn")
+        elif (
+            first_host_seen and multiplayer_host_seen is not None
+            and multiplayer_host_seen.get("id") != "direct-server"  # the stand-in until the real host answers
+            and now - multiplayer_host_seen.get("last_seen", 0) < MULTIPLAYER_STALE_SECONDS
+        ):
+            # Stay with the host we found first while it's alive, so the game can't flip between two.
+            rival = True
+            if host["id"] not in multiplayer_rival_hosts:
+                multiplayer_rival_hosts.add(host["id"])
+                print(f"[MP] ignoring a second host {host['callsign']}: still joined to {multiplayer_host_seen.get('callsign')}")
+        if not rival:
+            multiplayer_host_seen = host
+        if not rival and first_host_seen and multiplayer_role == "JOIN":
+            print(f"[MP] host available: {host['callsign']} from {host['addr']}")
+        sync_multiplayer_menu_status()
+
+    if packet.get("kind") not in ("vASW-aircraft", "vASW-peer"):
+        if (
+            packet.get("kind") == "vASW-state" and
+            multiplayer_role == "JOIN" and
+            multiplayer_host_seen is not None and
+            str(packet.get("id")) == str(multiplayer_host_seen.get("id")) and
+            multiplayer_can_join_server()
+        ):
+            apply_multiplayer_state(packet)
+        elif (
+            packet.get("kind") == "vASW-state-part" and
+            multiplayer_role == "JOIN" and
+            multiplayer_host_seen is not None and
+            str(packet.get("id")) == str(multiplayer_host_seen.get("id"))
+        ):
+            apply_multiplayer_state_part(packet)
+        return
+
+    try:
+        peer = {
+            "id": str(packet.get("id")),
+            "callsign": str(packet.get("callsign", "MP")),
+            "aircraft_type": str(packet.get("aircraft_type", "ASW")),
+            "player_type": str(packet.get("player_type", "Aircraft")),
+            "team": str(packet.get("team", "BLUFOR")),
+            "lat": float(packet["lat"]),
+            "lon": float(packet["lon"]),
+            "hdg": float(packet.get("hdg", 0)),
+            "alt": float(packet.get("alt", 0)),
+            "depth": float(packet.get("depth", 0)),
+            "speed": float(packet.get("speed", 0)),
+            "addr": addr[0],
+            "last_seen": now
+        }
+    except (KeyError, TypeError, ValueError):
+        return
+    if not (math.isfinite(peer["lat"]) and math.isfinite(peer["lon"]) and -90 <= peer["lat"] <= 90 and -180 <= peer["lon"] <= 180
+            and all(math.isfinite(peer[key]) for key in ("hdg", "alt", "depth", "speed"))):
+        return
+
+    multiplayer_recently_lost_peers.pop(peer["id"], None)
+    first_seen = peer["id"] not in multiplayer_peers
+    multiplayer_peers[peer["id"]] = peer
+    if first_seen:
+        print(f"[MP] saw {peer.get('player_type', 'Aircraft').lower()} {peer['callsign']} from {peer['addr']}")
+        if multiplayer_is_host_role():
+            update_multiplayer_channel_assignments()
+            multiplayer_last_state_broadcast = 0.0
+
+
+def finish_multiplayer_update(now):
+    global multiplayer_host_seen, multiplayer_last_state_broadcast
     for peer_id, peer in list(multiplayer_peers.items()):
         if now - peer.get("last_seen", 0) > MULTIPLAYER_STALE_SECONDS:
             print(f"[MP] lost aircraft {peer.get('callsign', peer_id)}")
@@ -17869,7 +18135,7 @@ def hf_send_order_packet(action="hf_order", **content):
         return False
     packet = dict({"kind": "vASW-action", "id": MULTIPLAYER_ID, "action": action}, **content)
     try:
-        return bool(send_multiplayer_payload(sock, json.dumps(packet).encode("utf-8"), "HF order"))
+        return bool(send_multiplayer_action_payload(sock, json.dumps(packet).encode("utf-8"), "HF order"))
     except OSError:
         return False
 

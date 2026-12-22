@@ -8168,11 +8168,11 @@ class Active_Sonobuoy(pygame.sprite.Sprite):
         return ((f_range_hz + f_doppler_hz) / 1e3) / 10
 
 
-# --- Plessey Type 2069 dipping sonar (Sea King HAS5/HAS6) ---
+# --- Plessey Type 2069 dipping sonar (Sea King HAS5/HAS6, and the EH10) ---
 # The helicopter hovers at about 40 ft and lowers the sonar body on a 700 ft
 # cable. The cable is measured from the aircraft, so 660 ft is the deepest it
 # gets at a 40 ft hover. Range, pulse and winch figures are game values.
-DIPPER_AIRCRAFT = ("SK HAS5", "SK HAS6")
+DIPPER_AIRCRAFT = ("SK HAS5", "SK HAS6", "EH10")
 DIPPER_HOVER_FT = 40.0
 DIPPER_HOVER_MIN_FT = 20.0
 DIPPER_HOVER_MAX_FT = 60.0
@@ -8248,7 +8248,7 @@ def update_dipper_speed():
 def dipper_deploy_problem():
     """Why the sonar can't be lowered now, or None."""
     if player_is_ship_or_sub() or dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE) not in DIPPER_AIRCRAFT:
-        return "Type 2069 is only on the Sea King. Set AIRCRAFT to SK HAS5 or SK HAS6 in the menu."
+        return f"This aircraft has no dipping sonar. Set AIRCRAFT to {', '.join(DIPPER_AIRCRAFT)} in the menu."
     height = aircraft_height_ft()
     if height is None or not DIPPER_HOVER_MIN_FT <= height <= DIPPER_HOVER_MAX_FT:
         now_at = "unknown" if height is None else f"{height:.0f} ft"

@@ -5168,7 +5168,8 @@ def alert_new_buoy_contacts(buoy):
         if new and not in_menu and now - buoy_alert_last >= BUOY_ALERT_GAP_SECONDS:
             buoy_alert_last = now
             play_alert(buoy_alert_sound)
-            notify(f"Buoy {buoy.channel}: new contact, bearing {float(detection['bearing']) % 360:03.0f}", "info")
+            kind = "Buoy" if any(buoy is item for item in sono_array) else "Dipping sonar"
+            notify(f"{kind} {buoy.channel}: new contact, bearing {float(detection['bearing']) % 360:03.0f}", "info")
 
 
 def play_launch_sound():
@@ -8203,6 +8204,9 @@ class DippingSonar(Active_Sonobuoy):
         self.owner = str(owner)
         self.winch = "LOWERING"  # LOWERING, RAISING or "" when still
         self.recovering = False
+        self.mode = dipper_mode  # ACTIVE pings, PASSIVE only listens
+        self.hydrophone = None
+        self.ping_echoes = {}
         self.last_heard = time.time()
         self.last_seq = 0.0
 
@@ -8216,14 +8220,31 @@ class DippingSonar(Active_Sonobuoy):
         text = font.render(str(channel), False, self.colour)
         self.label = pygame.transform.scale(text, (text.get_width() * 1.1, text.get_height() * 1.3))
 
+    def listening(self):
+        """Passive, and still in the water: the winch drowns everything else."""
+        return self.mode == "PASSIVE" and not self.winch and self.depth > 0.0
+
+    def ear(self):
+        """The hydrophone: a DIFAR that is never dropped, at the sonar's position."""
+        if self.hydrophone is None or self.hydrophone.channel != self.channel:
+            self.hydrophone = Sonobuoy((self.x, self.y), self.depth, self.blank_icon, 0, self.channel)
+        self.hydrophone.x, self.hydrophone.y, self.hydrophone.depth = self.x, self.y, self.depth
+        return self.hydrophone
+
     def generate_active_sonar_ping(self):
-        if self.winch:
+        if self.winch or self.mode == "PASSIVE":
             self.sweep_start_time = time.time()
             return False, self.start_khz * 1000, 0, 0
         return super().generate_active_sonar_ping()
 
 
+def listening_dipper_ears():
+    """Hydrophones of every dipping sonar that is listening, also other players'."""
+    return [item.ear() for item in active_sono_array if isinstance(item, DippingSonar) and item.listening()]
+
+
 own_dipper = None
+dipper_mode = "ACTIVE"
 dipper_fix = None  # (time, lat, lon) for the aircraft's speed
 dipper_speed_kt = None
 dipper_unsteady_since = None
@@ -8256,9 +8277,14 @@ def aircraft_carries(sonar_name):
     return any(name == sonar_name and aircraft in carriers for name, carriers in DIPPER_SONARS.values())
 
 
-def dipper_deploy_problem():
-    """Why the selected sonar can't be lowered now, or None."""
-    sonar_name, carriers = DIPPER_SONARS[sono_selection]
+def aircraft_dipper_selection():
+    """The launch bar choice for the sonar this aircraft carries, or None."""
+    return next((choice for choice, (name, _) in DIPPER_SONARS.items() if aircraft_carries(name)), None)
+
+
+def dipper_deploy_problem(selection):
+    """Why this sonar can't be lowered now, or None."""
+    sonar_name, carriers = DIPPER_SONARS[selection]
     if not aircraft_carries(sonar_name):
         return f"{sonar_name} is only on the {' and '.join(carriers)}. Set AIRCRAFT in the menu."
     height = aircraft_height_ft()
@@ -8276,19 +8302,20 @@ def dipper_deploy_problem():
     return None
 
 
-def toggle_dipping_sonar():
-    """LAUNCH with a dipping sonar selected: lower it, or winch it in."""
+def toggle_dipping_sonar(selection=None):
+    """Lower the sonar, or winch it in. The selection defaults to the launch bar's."""
     global own_dipper, dipper_last_send, dipper_unsteady_since
     if own_dipper is not None:
         own_dipper.recovering = not own_dipper.recovering
         notify("Raising the sonar." if own_dipper.recovering else "Lowering the sonar.", "info")
         return
-    problem = dipper_deploy_problem()
+    selection = selection or sono_selection
+    problem = dipper_deploy_problem(selection)
     if problem:
         notify(problem, "warn")
         return
     channel = int(displayed_channel)
-    own_dipper = DippingSonar(latlong_to_pix(float(lat), float(long)), sonoS_surface, len(active_sono_array), channel, MULTIPLAYER_ID, DIPPER_SONARS[sono_selection][0])
+    own_dipper = DippingSonar(latlong_to_pix(float(lat), float(long)), sonoS_surface, len(active_sono_array), channel, MULTIPLAYER_ID, DIPPER_SONARS[selection][0])
     active_sono_array.append(own_dipper)
     dipper_unsteady_since = None
     dipper_last_send = 0.0
@@ -8385,7 +8412,8 @@ def send_dipper_state(active, dipper=None):
     payload = json.dumps({
         "kind": "vASW-action", "id": MULTIPLAYER_ID, "action": "dip", "active": active,
         "channel": int(dipper.channel), "lat": dip_lat, "lon": dip_lon,
-        "depth": float(dipper.depth), "winch": dipper.winch, "sonar_name": dipper.sonar_name, "seq": time.time()
+        "depth": float(dipper.depth), "winch": dipper.winch, "sonar_name": dipper.sonar_name,
+        "mode": dipper.mode, "seq": time.time()
     }).encode("utf-8")
     try:
         if active:  # another follows shortly, so a lost one doesn't matter
@@ -8435,6 +8463,7 @@ def apply_multiplayer_dip(packet):
     dipper.depth = max(0.0, min(DIPPER_CABLE_FT, dip_depth))
     winch = str(packet.get("winch", ""))
     dipper.winch = winch if winch in ("LOWERING", "RAISING") else ""
+    dipper.mode = "PASSIVE" if packet.get("mode") == "PASSIVE" else "ACTIVE"
     dipper.last_heard = time.time()
 
 
@@ -9160,6 +9189,8 @@ def channel_is_selected_or_listened(channel):
     if not is_numeric_channel(channel):
         return False
     channel_int = int(channel)
+    if own_dipper is not None and int(own_dipper.channel) == channel_int:
+        return True
     for slot in spectrogram_slot_array:
         if is_numeric_channel(slot.selected) and int(slot.selected) == channel_int:
             return True
@@ -9817,9 +9848,9 @@ class SpectrogramSlot:
         now = time.time()
         total_cycle = active_sono.sweep_time + active_sono.gap_time
         elapsed = (now - active_sono.sweep_start_time) % total_cycle
-        if getattr(active_sono, "winch", ""):
+        if getattr(active_sono, "winch", "") or getattr(active_sono, "mode", "ACTIVE") == "PASSIVE":
             return {
-                "state": active_sono.winch,
+                "state": active_sono.winch or "PASSIVE",
                 "freq_hz": 0,
                 "source_db": 0,
                 "progress": 0,
@@ -10696,7 +10727,7 @@ def update_submarine_reactions(dt_seconds):
         nearest_dicass_nm = None
         active_dicass_close = False
         for active_sono in active_sono_array:
-            if getattr(active_sono, "winch", ""):
+            if getattr(active_sono, "winch", "") or getattr(active_sono, "mode", "ACTIVE") == "PASSIVE":
                 continue  # not pinging, so the sub can't hear it
             active_pos = pygame.Vector2(active_sono.x, active_sono.y)
             distance_nm = world_distance_nm(contact_pos, active_pos)
@@ -13074,7 +13105,7 @@ def get_sonobuoy_by_channel(sono_channel):
     for sono in sono_array:
         if str(sono.channel) == str(sono_channel):
             return sono
-    return None
+    return next((ear for ear in listening_dipper_ears() if str(ear.channel) == str(sono_channel)), None)
 
 
 def generate_torpedo_acoustic_signal(t, fs, duration, sono_channel):
@@ -16211,7 +16242,7 @@ def buoy_to_mp(buoy, kind):
             "source_db": float(getattr(buoy, "source_db", 200.0))
         })
         if isinstance(buoy, DippingSonar):
-            data.update({"sonar": "2069", "owner": buoy.owner, "winch": buoy.winch, "sonar_name": buoy.sonar_name})
+            data.update({"sonar": "2069", "owner": buoy.owner, "winch": buoy.winch, "sonar_name": buoy.sonar_name, "mode": buoy.mode})
     return data
 
 
@@ -16824,6 +16855,7 @@ def apply_multiplayer_state(packet):
                 buoy = existing_active_sonos.get(channel) or DippingSonar((0, 0), sonoS_surface, index, channel)
                 buoy.owner = str(item.get("owner", ""))
                 buoy.winch = str(item.get("winch", ""))
+                buoy.mode = "PASSIVE" if item.get("mode") == "PASSIVE" else "ACTIVE"
                 buoy.sonar_name = item.get("sonar_name") if item.get("sonar_name") in DIPPER_NAMES else DIPPER_NAMES[0]
                 buoy.x = buoy.rect.x = float(item.get("x", 0.0))
                 buoy.y = buoy.rect.y = float(item.get("y", 0.0))
@@ -18130,7 +18162,7 @@ HF_DEFAULT_URL = "https://modvirtual.net/api/map/hf"
 HF_FETCH_SECONDS = 15.0
 HF_DEPTH_RATE_MPS = 2.0
 HF_RETRY_SECONDS = 120.0
-HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK")
+HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER")
 hf_results = Queue()
 hf_fetch_running = False
 hf_last_fetch = 0.0
@@ -19075,6 +19107,9 @@ order_widgets = (
 vlf_mode_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((1470, 10), (84, 28)), text="DOWNLINK", manager=manager
 )
+dipper_mode_button = pygame_gui.elements.UIButton(
+    relative_rect=pygame.Rect((1400, 10), (64, 28)), text="DIPPER", manager=manager
+)
 vlf_station_dropdown = force_dropdown_down(pygame_gui.elements.UIDropDownMenu(
     options_list=list(vlf_comms.STATIONS), starting_option="ANTHORN",
     relative_rect=pygame.Rect((LEFT_PANEL_WIDTH + 24, 106), (170, 30)), manager=manager, expansion_height_limit=220
@@ -19089,7 +19124,7 @@ vlf_value_entry = pygame_gui.elements.UITextEntryLine(
     relative_rect=pygame.Rect((LEFT_PANEL_WIDTH + 326, 174), (400, 30)), manager=manager
 )
 vlf_widgets = (vlf_station_dropdown, vlf_to_entry, vlf_key_entry, vlf_word_dropdown, vlf_value_entry)
-hf_tab_buttons = (hf_receivers_button, hf_decrypt_mode_button, hf_orders_mode_button, vlf_mode_button)
+hf_tab_buttons = (hf_receivers_button, hf_decrypt_mode_button, hf_orders_mode_button, vlf_mode_button, dipper_mode_button)
 hf_decrypt_widgets = (hf_cipher_entry, hf_key_entry, hf_decrypt_button, hf_clear_button)
 for _hf_widget in hf_tab_buttons + hf_decrypt_widgets + (hf_tune_entry,) + order_widgets + vlf_widgets:
     _hf_widget.hide()
@@ -19187,6 +19222,8 @@ def handle_hf_tab_event(event):
             position = internal_mouse_pos(pygame.mouse.get_pos())
             if display_mode == "RECEIVERS" and hf_view_rect.collidepoint(position.x - LEFT_PANEL_WIDTH, position.y):
                 hf_tune(hf_tuned_khz + event.y * 0.1)
+            elif display_mode == "DIPPER":
+                zoom_dipper_view(event.y, position.x - LEFT_PANEL_WIDTH, position.y)
             else:
                 hf_scroll -= event.y * 40
             return True
@@ -20112,10 +20149,380 @@ def draw_map_background(surface):
     surface.blit(coast_cache["surface"], (0, 0))
 
 
+# --- Dipping sonar page ---
+# PASSIVE: frequency across, newest sound at the bottom. ACTIVE: range across,
+# newest ping at the bottom. Both are worked out from sound. PASSIVE uses the
+# buoy spectrograms' sound, in longer pieces, so lines two hertz apart are still
+# separate. ACTIVE builds the sound that comes back, and measures
+# range, bearing and strength from it.
+DIPPER_CHUNK_SECONDS = 1.5
+DIPPER_ROW_SECONDS = 0.2
+DIPPER_ROWS = 1000
+DIPPER_BINS = int(fs * DIPPER_CHUNK_SECONDS) // 2
+DIPPER_BIN_HZ = 1.0 / DIPPER_CHUNK_SECONDS
+DIPPER_MAX_HZ = DIPPER_BINS * DIPPER_BIN_HZ
+DIPPER_PINGS = 150
+DIPPER_RANGE_BINS = 1600
+DIPPER_SAMPLES_PER_NM = 2.0 * 1852.0 / SOUND_SPEED_MPS * fs
+DIPPER_PULSE_HZ = (1400.0, 1600.0)  # the 9.3-9.5 kHz sweep, shifted down to where it can be heard
+DIPPER_PROCESSING_DB = 10.0  # what matching with the pulse adds
+DIPPER_ECHO_EXCESS_DB = 3.0  # over the clutter, as for a contact on the map
+dipper_gram = np.zeros((DIPPER_ROWS, DIPPER_BINS), dtype=np.uint8)
+dipper_pings = np.zeros((DIPPER_PINGS, DIPPER_RANGE_BINS), dtype=np.uint8)
+dipper_window = np.hanning(int(fs * DIPPER_CHUNK_SECONDS)).astype(np.float32)
+dipper_colours = np.stack([
+    np.interp(np.arange(256), (0, 70, 150, 215, 255), levels)
+    for levels in ((4, 8, 40, 210, 255), (9, 62, 170, 235, 255), (14, 52, 84, 120, 235))
+], axis=1).astype(np.uint8)
+dipper_history_version = 0
+dipper_last_row = 0.0
+dipper_last_echoes = []  # (range, bearing, dB over the clutter) measured in the last ping
+dipper_view = [0.0, DIPPER_MAX_HZ]
+dipper_marker_hz = None
+dipper_plot_rect = pygame.Rect(24, 170, 900, 700)
+dipper_plot_cache = {"key": None, "surface": None}
+dipper_history_owner = None
+
+
+class DipperListener:
+    """Stands in for a display slot, so LISTEN can play the dipping sonar."""
+
+    @property
+    def selected(self):
+        return own_dipper.channel if own_dipper is not None else None
+
+    def get_passive_sonobuoy_for_slot(self):
+        return own_dipper.ear() if own_dipper is not None and own_dipper.mode == "PASSIVE" else None
+
+
+dipper_listener = DipperListener()
+
+
+def note_dipper_echo(contact, range_nm, bearing, excess_db):
+    """The strongest return from each contact while the pulse is out."""
+    best = own_dipper.ping_echoes.get(contact)
+    if best is None or excess_db > best[2]:
+        own_dipper.ping_echoes[contact] = (range_nm, bearing, excess_db)
+
+
+def dipper_pulse():
+    """The transmitted sweep, faded in and out."""
+    t = np.arange(fs) / fs
+    low, high = DIPPER_PULSE_HZ
+    return np.hanning(len(t)) * np.sin(2 * np.pi * (low * t + (high - low) * t ** 2 / 2))
+
+
+def dipper_ping_sound(returns):
+    """What comes back after one ping, on three channels: all round, north-south and
+    east-west, as in a DIFAR. Sea noise, reverberation and the echoes."""
+    pulse = dipper_pulse()
+    length = int(DIPPER_RANGE_NM * DIPPER_SAMPLES_PER_NM) + len(pulse)
+    ranges = np.arange(length) / DIPPER_SAMPLES_PER_NM
+    sound = np.random.normal(0.0, 1.0, (3, length)) * (1.0 + 6.0 * np.exp(-ranges / 0.25))
+    unit = math.sqrt(2.0 / float(np.sum(pulse ** 2)))  # an echo this loud ends up level with the noise
+    for range_nm, bearing, excess_db in returns:
+        start = int(range_nm * DIPPER_SAMPLES_PER_NM)
+        angle = math.radians(bearing)
+        echo = unit * 10 ** ((excess_db + DIPPER_PROCESSING_DB) / 20) * pulse
+        for channel, share in enumerate((1.0, math.cos(angle), math.sin(angle))):
+            sound[channel, start:start + len(pulse)] += share * echo
+    return sound
+
+
+def match_dipper_pulse(sound):
+    """Squeeze each one second echo to a few metres. Complex, one value per sample of delay."""
+    size = 2 ** math.ceil(math.log2(sound.shape[1] + fs))
+    spectrum = np.fft.fft(sound, size) * np.conj(np.fft.fft(dipper_pulse(), size))
+    spectrum[:, size // 2:] = 0
+    return np.fft.ifft(spectrum)[:, :sound.shape[1] - fs]
+
+
+def measure_dipper_echoes(matched, level):
+    """Find the echoes in the sound and measure them: range, bearing, dB over the clutter."""
+    block = int(0.25 * DIPPER_SAMPLES_PER_NM)
+    count = len(level) // block
+    local = np.median(level[:count * block].reshape(count, block), axis=1)
+    noise = np.interp(np.arange(len(level)), (np.arange(count) + 0.5) * block, local) + 1.6  # median to mean power
+    excess = level - noise - DIPPER_PROCESSING_DB
+    found = []
+    gap = int(0.05 * DIPPER_SAMPLES_PER_NM)
+    while len(found) < DIFAR_MAX_DETECTIONS_PER_BUOY:
+        peak = int(np.argmax(excess))
+        if excess[peak] < DIPPER_ECHO_EXCESS_DB:
+            break
+        all_round = np.conj(matched[0, peak])
+        north, east = ((matched[channel, peak] * all_round).real for channel in (1, 2))
+        found.append((peak / DIPPER_SAMPLES_PER_NM, math.degrees(math.atan2(east, north)) % 360, float(excess[peak])))
+        excess[max(0, peak - gap):peak + gap] = -999.0
+    return sorted(found)
+
+
+def add_dipper_ping(dipper, returns):
+    """Turn the sound of the finished ping into one line of the range display. Runs in its own thread."""
+    global dipper_last_echoes, dipper_history_version
+    matched = match_dipper_pulse(dipper_ping_sound(returns))
+    level = 20.0 * np.log10(np.abs(matched[0]) + 1e-6)
+    echoes = measure_dipper_echoes(matched, level)
+    row = np.maximum.reduceat(level, np.linspace(0, len(level), DIPPER_RANGE_BINS, endpoint=False).astype(int))
+    if own_dipper is not dipper:
+        return
+    dipper_last_echoes = echoes
+    dipper_pings[:-1] = dipper_pings[1:]
+    dipper_pings[-1] = np.clip((row - np.median(row) + 2.0) * 7.0, 1, 255)
+    dipper_history_version += 1
+
+
+def add_dipper_sound():
+    """One line of the passive waterfall, or a blank one while the winch runs."""
+    global dipper_history_version
+    row = 0
+    if own_dipper.listening():
+        signal = generate_signal_chunk(
+            fs, DIPPER_CHUNK_SECONDS, contacts, random.randint(60, 85), (1, min(3499, fs / 2 - 1)), own_dipper.channel
+        )
+        level = 20.0 * np.log10(np.abs(np.fft.rfft(signal[:len(dipper_window)] * dipper_window))[:DIPPER_BINS] + 1e-6)
+        row = np.clip((level - np.median(level) - 4.0) * 6.5, 0, 255)
+    dipper_gram[:-1] = dipper_gram[1:]
+    dipper_gram[-1] = row
+    dipper_history_version += 1
+
+
+def update_dipper_page_history():
+    """Record the player's own sonar, also while another page is open."""
+    global dipper_last_row, dipper_history_owner, dipper_last_echoes, dipper_history_version
+    dipper = own_dipper
+    if dipper is None:
+        return
+    if dipper is not dipper_history_owner:  # a new dip starts with clean displays
+        dipper_history_owner = dipper
+        dipper_gram.fill(0)
+        dipper_pings.fill(0)
+        dipper_last_echoes = []
+        dipper_history_version += 1
+    if not dipper.listening():
+        dipper.ear().detections = []
+        for contact in contacts:
+            for tone in getattr(contact, "tones", None) or ():
+                tone.received_db.pop(str(dipper.channel), None)
+    if dipper.mode == "ACTIVE":
+        pinging = getattr(dipper, "current_transmitting", False)
+        if getattr(dipper, "was_pinging", False) and not pinging:
+            returns, dipper.ping_echoes = list(dipper.ping_echoes.values()), {}
+            if not dipper.winch:  # else it was cut short
+                Thread(target=add_dipper_ping, args=(dipper, returns), daemon=True).start()
+        dipper.was_pinging = pinging
+    elif time.time() - dipper_last_row >= DIPPER_ROW_SECONDS:
+        dipper_last_row = time.time()
+        add_dipper_sound()
+
+
+def set_dipper_mode(mode):
+    global dipper_mode, dipper_last_send, multiplayer_last_state_broadcast
+    dipper_mode = mode
+    if own_dipper is None or own_dipper.mode == mode:
+        return
+    own_dipper.mode = mode
+    own_dipper.ping_echoes = {}
+    own_dipper.was_pinging = False
+    own_dipper.sweep_start_time = time.time()
+    dipper_last_send = multiplayer_last_state_broadcast = 0.0
+
+
+def set_ordered_depth(value_ft):
+    """Same as typing it in the launch bar."""
+    global depth
+    depth = max(BUOY_MIN_DEPTH_FT, min(BUOY_MAX_DEPTH_FT, int(value_ft)))
+    depth_entry.set_text(str(depth))
+
+
+def toggle_dipper_listen():
+    global listening_spectrogram_slot
+    with listen_audio_lock:
+        if listening_spectrogram_slot is dipper_listener:
+            listening_spectrogram_slot = None
+        elif dipper_listener.get_passive_sonobuoy_for_slot() is not None:
+            listening_spectrogram_slot = dipper_listener
+        else:
+            notify("Lower the sonar and set it to PASSIVE to listen.", "warn")
+    for slot in spectrogram_slot_array:
+        slot.sync_listen_button_style()
+
+
+def set_dipper_view(low, high):
+    width = max(50.0, min(DIPPER_MAX_HZ, high - low))
+    low = max(0.0, min(DIPPER_MAX_HZ - width, low))
+    dipper_view[:] = [low, low + width]
+
+
+def zoom_dipper_view(steps, x, y):
+    if dipper_mode != "PASSIVE" or not dipper_plot_rect.collidepoint(x, y):
+        return
+    low, high = dipper_view
+    part = (x - dipper_plot_rect.x) / dipper_plot_rect.width
+    pointed = low + part * (high - low)
+    width = max(50.0, min(DIPPER_MAX_HZ, (high - low) * 0.8 ** steps))
+    set_dipper_view(pointed - part * width, pointed + (1.0 - part) * width)
+
+
+def pan_dipper_view(direction):
+    step = (dipper_view[1] - dipper_view[0]) * 0.25 * direction
+    set_dipper_view(dipper_view[0] + step, dipper_view[1] + step)
+
+
+def mark_dipper_frequency():
+    """Click the waterfall to mark a line and its harmonics; click the mark to clear it."""
+    global dipper_marker_hz
+    if dipper_mode != "PASSIVE":
+        return
+    low, high = dipper_view
+    x = internal_mouse_pos(pygame.mouse.get_pos()).x - LEFT_PANEL_WIDTH - dipper_plot_rect.x
+    hz = low + (high - low) * x / dipper_plot_rect.width
+    near = (high - low) * 5 / dipper_plot_rect.width
+    dipper_marker_hz = None if dipper_marker_hz is not None and abs(hz - dipper_marker_hz) <= near else hz
+
+
+def dipper_waterfall_surface(size, passive):
+    """The visible part of the history. Lines narrower than a pixel keep their strength."""
+    key = (dipper_history_version, tuple(dipper_view), size, passive)
+    if dipper_plot_cache["key"] != key:
+        width, height = size
+        if passive:
+            rows = dipper_gram[-height:]
+            low, high = (hz / DIPPER_BIN_HZ for hz in dipper_view)
+        else:
+            shown = dipper_pings[-max(1, height // 5):]
+            rows = np.repeat(shown, 5, axis=0)
+            low, high = 0.0, float(DIPPER_RANGE_BINS)
+        first = np.minimum(np.linspace(low, high, width, endpoint=False).astype(int), rows.shape[1] - 1)
+        last = max(first[-1] + 1, min(rows.shape[1], int(math.ceil(high))))
+        picture = np.maximum.reduceat(rows[:, first[0]:last], first - first[0], axis=1)
+        image = pygame.surfarray.make_surface(dipper_colours[picture].swapaxes(0, 1))
+        surface = pygame.Surface(size)
+        surface.fill(tuple(int(value) for value in dipper_colours[0]))
+        surface.blit(image, (0, height - image.get_height()))
+        dipper_plot_cache.update(key=key, surface=surface)
+    return dipper_plot_cache["surface"]
+
+
+def axis_step(span, most=8):
+    """A round spacing that gives at most this many divisions."""
+    rough = span / most
+    size = 10.0 ** math.floor(math.log10(rough))
+    return next(size * factor for factor in (1, 2, 5, 10) if size * factor >= rough)
+
+
+def draw_dipper_page(surface):
+    hf_buttons.clear()
+    surface.fill(TAC_BG)
+    width, height = surface.get_size()
+    label_font = cached_sys_font(TAC_FONT, 13)
+    mono = cached_sys_font(TAC_FONT, 15)
+    dipper = own_dipper
+    selection = aircraft_dipper_selection()
+    passive = dipper_mode == "PASSIVE"
+
+    title = cached_sys_font(TAC_FONT, 20, True).render("DIPPING SONAR", True, TAC_TEXT)
+    surface.blit(title, (24, 50))
+    if dipper is not None:
+        state = "RAISING TO STOW" if dipper.recovering else dipper.winch or ("LISTENING" if passive else "PINGING")
+        text = f"{dipper.sonar_name}  CH {dipper.channel}  {dipper.depth:.0f} FT  {state}"
+        colour = TAC_AMBER if dipper.winch or dipper.recovering else TAC_GREEN
+    elif selection is not None:
+        text, colour = f"{DIPPER_SONARS[selection][0]}  ABOARD", TAC_DIM
+    else:
+        text, colour = "NONE ON THIS AIRCRAFT. SET AIRCRAFT TO SK HAS5, SK HAS6 OR EH10 IN THE MENU", TAC_AMBER
+    surface.blit(label_font.render(text, True, colour), (title.get_width() + 44, 56))
+
+    def button(x, y, w, label, action, lit=None):
+        rect = pygame.Rect(x, y, w, 30)
+        hf_draw_button(surface, rect, label, action)
+        if lit:
+            pygame.draw.rect(surface, lit, rect, 2)
+        return rect.right + 6
+
+    x = button(24, 84, 84, "ACTIVE", lambda: set_dipper_mode("ACTIVE"), None if passive else TAC_RED)
+    x = button(x, 84, 84, "PASSIVE", lambda: set_dipper_mode("PASSIVE"), TAC_GREEN if passive else None)
+    if dipper is not None or selection is not None:
+        label = "LOWER" if dipper is None or dipper.recovering else "RAISE"
+        x = button(x + 14, 84, 84, label, lambda: toggle_dipping_sonar(selection or next(iter(DIPPER_SONARS))))
+    x += 14
+    for step in (-50, -10):
+        x = button(x, 84, 46, str(step), lambda d=step: set_ordered_depth(depth + d))
+    ordered = mono.render(f"{depth} FT", True, TAC_TEXT)
+    surface.blit(ordered, ordered.get_rect(center=(x + 34, 99)))
+    x += 74
+    for step in (10, 50):
+        x = button(x, 84, 46, f"+{step}", lambda d=step: set_ordered_depth(depth + d))
+    listening = listening_spectrogram_slot is dipper_listener
+    button(x + 14, 84, 104, "LISTEN ON" if listening else "LISTEN OFF", toggle_dipper_listen, TAC_GREEN if listening else None)
+
+    list_height = 34 + 22 * DIFAR_MAX_DETECTIONS_PER_BUOY
+    plot = dipper_plot_rect
+    plot.update(24, 160, width - 48, max(200, height - TAC_STATUS_H - list_height - 24 - 160))
+    low, high = dipper_view if passive else (0.0, DIPPER_RANGE_NM)
+    if passive:
+        x = button(24, 122, 64, "FULL", lambda: set_dipper_view(0.0, DIPPER_MAX_HZ))
+        x = button(x, 122, 40, "<", lambda: pan_dipper_view(-1))
+        x = button(x, 122, 40, ">", lambda: pan_dipper_view(1))
+    else:
+        x = 24
+    surface.blit(dipper_waterfall_surface(plot.size, passive), plot)
+
+    position = internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0)
+    pointed = low + (high - low) * (position.x - plot.x) / plot.width if plot.collidepoint(position) else None
+    if passive:
+        text = "WHEEL: ZOOM   CLICK: MARK A LINE AND ITS HARMONICS" if pointed is None else f"{pointed:.1f} HZ   {(plot.bottom - position.y) * DIPPER_ROW_SECONDS:.0f} S AGO"
+        if dipper_marker_hz is not None:
+            text += f"   MARK {dipper_marker_hz:.1f} HZ"
+    else:
+        text = "RANGE OF EACH ECHO, NEWEST PING AT THE BOTTOM" if pointed is None else f"{pointed:.2f} NM"
+    surface.blit(label_font.render(text, True, TAC_DIM), (x + 8 if passive else x, 130))
+
+    step = axis_step(high - low)
+    value = math.ceil(low / step) * step
+    while value <= high + step * 0.001:
+        tick = plot.x + plot.width * (value - low) / (high - low)
+        pygame.draw.line(surface, TAC_LINE, (tick, plot.bottom), (tick, plot.bottom + 4))
+        label = label_font.render(f"{value:g} {'Hz' if passive else 'NM'}", True, TAC_DIM)
+        surface.blit(label, (max(plot.x, min(tick - label.get_width() / 2, plot.right - label.get_width())), plot.bottom + 5))
+        value += step
+    if passive and dipper_marker_hz:
+        for harmonic in range(1, int(high / dipper_marker_hz) + 1 if high / dipper_marker_hz < 40 else 2):
+            hz = dipper_marker_hz * harmonic
+            if low <= hz <= high:
+                mark = plot.x + plot.width * (hz - low) / (high - low)
+                draw_dotted_line(surface, TAC_AMBER, (mark, plot.y), (mark, plot.bottom), 1, 4, 8)
+                surface.blit(label_font.render(f"{harmonic}", True, TAC_AMBER), (mark + 3, plot.y + 2))
+    if dipper is None:
+        label = mono.render("SONAR ABOARD", True, TAC_DIM)
+        surface.blit(label, label.get_rect(center=plot.center))
+    pygame.draw.rect(surface, TAC_LINE, plot, 1)
+    hf_buttons.append((plot.move(LEFT_PANEL_WIDTH, 0), mark_dipper_frequency))
+
+    # What it hears now
+    y = plot.bottom + 30
+    if passive:
+        columns = (("BEARING", 24), ("ACCURACY", 140), ("STRONGEST LINE", 260), ("OVER NOISE", 430))
+        found = sorted(dipper.ear().detections, key=lambda item: item["bearing"]) if dipper is not None and dipper.listening() else []
+        rows = [(
+            f"{item['bearing'] % 360:03.0f}", f"+/-{item['uncert']:.0f}", f"{item['freq']:.1f} Hz", f"{item['snr']:.0f} dB"
+        ) for item in found]
+    else:
+        columns = (("RANGE", 24), ("BEARING", 140), ("OVER CLUTTER", 260))
+        rows = [(f"{item[0]:.2f} NM", f"{item[1] % 360:03.0f}", f"{item[2]:.0f} dB") for item in (dipper_last_echoes if dipper is not None else [])]
+    for label, column_x in columns:
+        surface.blit(label_font.render(label, True, TAC_DIM), (column_x, y))
+    if not rows:
+        surface.blit(mono.render("Nothing heard." if passive else "No echoes.", True, TAC_DIM), (24, y + 20))
+    for index, row in enumerate(rows[:DIFAR_MAX_DETECTIONS_PER_BUOY]):
+        for text, (_, column_x) in zip(row, columns):
+            surface.blit(mono.render(text, True, TAC_TEXT), (column_x, y + 20 + index * 22))
+
+
 TOP_BAR_BUTTONS = (
     (radar_orientation_button, 88), (radar_range_button, 72),
     (map_mode_button, 54), (radar_mode_button, 64),
-    (hf_receivers_button, 112), (hf_decrypt_mode_button, 100), (hf_orders_mode_button, 68), (vlf_mode_button, 84),
+    (hf_receivers_button, 112), (hf_decrypt_mode_button, 100), (hf_orders_mode_button, 68), (vlf_mode_button, 84), (dipper_mode_button, 66),
     (bearing_lines_button, 88), (ship_inject_button, 124), (settings_button, 48),
 )
 TOP_BAR_CLOCK_W = 112
@@ -20188,7 +20595,7 @@ def draw_game_bars(surface):
     pygame.draw.rect(surface, TAC_BAR, strip)
     pygame.draw.line(surface, TAC_LINE, strip.topleft, strip.topright)
     pygame.draw.line(surface, TAC_LINE, (LEFT_PANEL_WIDTH, TAC_BAR_H), (LEFT_PANEL_WIDTH, canvas_height))
-    parts = ["HF DECRYPT" if display_mode == "HF" else "HF ORDERS" if display_mode == "ORDERS" else display_mode]
+    parts = ["DIPPING SONAR" if display_mode == "DIPPER" else "HF DECRYPT" if display_mode == "HF" else "HF ORDERS" if display_mode == "ORDERS" else display_mode]
     if lat is not None and long is not None:
         parts.append(f"OWN {float(lat):.3f} {float(long):.3f}")
         parts.append(f"HDG {float(hdg or 0) % 360:03.0f}")
@@ -21339,6 +21746,8 @@ while running:
                 open_hf_tab("ORDERS")
             if event.ui_element == vlf_mode_button:
                 open_hf_tab("DOWNLINK")
+            if event.ui_element == dipper_mode_button:
+                open_hf_tab("DIPPER")
             if event.ui_element == hf_decrypt_button:
                 hf_run_decrypt()
             if event.ui_element == hf_clear_button:
@@ -22302,6 +22711,8 @@ while running:
             clutter_db = bottom_clutter_db(dist, active_depth, current_freq_khz, sea_depth_at(active_lat, active_lon) or None)
             contact.active_echo_db = echo_db
             contact.active_clutter_db = clutter_db
+            if transmitting and active_sono is own_dipper and dist < active_sono.max_range_nm:
+                note_dipper_echo(contact, dist, haversine_bearing(active_lat, active_lon, *contact_latlong), echo_db - clutter_db)
             if transmitting and dist < getattr(active_sono, "max_range_nm", 5.0) and echo_db >= clutter_db + 3.0:
                 render_x,render_y = map_layer.translate_point(latlong_to_pix(contact_latlong[0],contact_latlong[1]))
                 mark_contact_detected_unknown(contact)
@@ -22316,7 +22727,7 @@ while running:
                 
 
 
-    for i,sono in enumerate(sono_array):
+    for i,sono in enumerate(list(sono_array) + listening_dipper_ears()):
         if channel_is_selected_or_listened(sono.channel):
             sono_lat, sono_lon = pix_to_latlong(sono.x, sono.y)
             for contact in contacts:
@@ -22368,7 +22779,7 @@ while running:
             contact.detected = False
 
     detections_by_contact = {}
-    for buoy in sono_array:
+    for buoy in list(sono_array) + listening_dipper_ears():
         for detection in getattr(buoy, "detections", []):
             if not detection.get("contact_like", True):
                 continue
@@ -22429,6 +22840,7 @@ while running:
             if spectrogram_ui.sono.channel not in active_spectrogram_channels:
                 continue
             spectrogram_ui.update()
+    update_dipper_page_history()
     update_spectrogram_listener()
     #draw_contact_menu()
     if display_mode == "MAP":
@@ -22456,6 +22868,8 @@ while running:
             draw_hf_orders(map_surf)
         elif display_mode == "DOWNLINK":
             draw_downlink(map_surf)
+        elif display_mode == "DIPPER":
+            draw_dipper_page(map_surf)
         else:
             draw_map_background(map_surf)
         if display_mode not in HF_MODES:

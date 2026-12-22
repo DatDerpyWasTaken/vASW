@@ -116,3 +116,5 @@ The contact creation menu has `Whale`, `Dolphin`, and `Krill` under `Biological`
 | Type 2069 / FLASH dipping sonar ping | FMCW sweep | 9300-9500, ends at 10450-10650 | 200 | default | default |
 | Torpedo runner | Torpedo Runner | `650 + speed_kt * 8` | 108 | 2 | 7 |
 | Torpedo explosion | Torpedo Explosion | 120 | 145 | default | default |
+
+In PASSIVE a dipping sonar sends nothing and hears exactly what a DIFAR at the same place and depth hears.

@@ -49,6 +49,7 @@ import email.utils
 import urllib.request
 import urllib.parse
 import tempfile
+import shutil
 import zipfile
 import subprocess
 
@@ -191,7 +192,7 @@ DIFAR_DETECTION_UPDATE_INTERVAL_SEC = 0.20
 DIFAR_HIDDEN_DETECTION_UPDATE_INTERVAL_SEC = 1.50
 DIFAR_DETECTION_UPDATE_JITTER_SEC = 0.45
 SOUND_SPEED_MPS = 1500.0
-APP_VERSION = "0.3.13"
+APP_VERSION = "0.3.14"
 GITHUB_OWNER = "DatDerpyWasTaken"
 GITHUB_REPO = "vASW"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -4222,77 +4223,137 @@ def keep_player_config(source_dir, app_dir):
 
 
 def write_update_batch(source_dir, app_dir, temp_dir):
+    """The script that copies the new files once this program has closed, and starts it again."""
     script_path = os.path.join(temp_dir, "apply_vasw_update.bat")
-    exe_path = os.path.join(app_dir, "vASW.exe")
+    source, app = (path.replace("%", "%%") for path in (source_dir, app_dir))
+    pid = os.getpid()
     lines = [
         "@echo off",
+        "chcp 65001 >nul",
         "setlocal",
-        "echo Updating vASW...",
-        "timeout /t 2 /nobreak >nul",
-        f'xcopy "{source_dir}\\*" "{app_dir}\\" /E /I /Y >nul',
-        f'start "" "{exe_path}"',
+        "echo Updating vASW. Please wait...",
+        "set tries=0",
+        ":wait",
+        f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
+        "if errorlevel 1 goto copy",
+        "set /a tries+=1",
+        f"if %tries% geq 20 taskkill /F /PID {pid} >nul 2>nul",
+        "ping -n 2 127.0.0.1 >nul",
+        "if %tries% lss 25 goto wait",
+        ":copy",
+        "ping -n 2 127.0.0.1 >nul",
+        f'xcopy "{source}\\*" "{app}\\" /E /I /Y >nul',
+        "if not errorlevel 1 goto start",
+        "echo.",
+        "echo The update could not be copied into the vASW folder:",
+        f'echo "{app}"',
+        "echo Close every vASW window, then copy the files from here by hand:",
+        f'echo "{source}"',
+        "pause",
+        ":start",
+        f'start "" /D "{app}" "{app}\\vASW.exe"',
         "endlocal"
     ]
-    with open(script_path, "w", encoding="ascii", errors="ignore") as script_file:
-        script_file.write("\n".join(lines))
+    with open(script_path, "w", encoding="utf-8", newline="\r\n") as script_file:
+        script_file.write("\n".join(lines) + "\n")
     return script_path
 
 
-def download_release_asset(asset, zip_path):
+class UpdateStopped(Exception):
+    """The update can't go on; the text is for the player."""
+
+
+update_job = None  # {"text", "ready", "failed", "cancel"} while an update is being fetched
+
+
+def download_release_asset(asset, zip_path, job):
     request = urllib.request.Request(
         asset["browser_download_url"],
         headers={"User-Agent": f"vASW/{APP_VERSION}"}
     )
+    total = int(asset.get("size") or 0)
+    done = 0
     with urllib.request.urlopen(request, timeout=60, context=https_context()) as response, open(zip_path, "wb") as out_file:
-        while True:
+        while not job["cancel"]:
             chunk = response.read(1024 * 256)
             if not chunk:
                 break
             out_file.write(chunk)
+            done += len(chunk)
+            size = f"{done / 1e6:.0f} of {total / 1e6:.0f} MB ({min(100, done * 100 // total)}%)" if total else f"{done / 1e6:.0f} MB"
+            job["text"] = f"Downloading {size}"
+    if total and done != total and not job["cancel"]:
+        raise UpdateStopped("The download was cut short. Press UPDATE to try again.")
 
 
-def check_and_install_update():
-    settings_update_status_label.set_text("Checking...")
+def run_update_job(job):
+    """Fetch and unpack the new version, away from the main loop so the window keeps working."""
     try:
         release = latest_release_metadata()
         latest_tag = str(release.get("tag_name", ""))
         if parse_version_tag(latest_tag) <= parse_version_tag(APP_VERSION):
-            settings_update_status_label.set_text(f"Current v{APP_VERSION}")
-            return
+            raise UpdateStopped(f"You already have the newest version, v{APP_VERSION}.")
         asset = select_release_asset(release)
         if asset is None:
-            settings_update_status_label.set_text("No Windows zip")
-            return
+            raise UpdateStopped(f"{latest_tag} is still being built. Try again in 5 minutes.")
         if not getattr(sys, "frozen", False):
-            settings_update_status_label.set_text(f"Latest {latest_tag}; packaged app only")
-            return
-
-        settings_update_status_label.set_text(f"Downloading {latest_tag}")
+            raise UpdateStopped(f"Running from source: use git pull to get {latest_tag}.")
         temp_dir = tempfile.mkdtemp(prefix="vasw_update_")
-        zip_path = os.path.join(temp_dir, str(asset.get("name", "vASW-update.zip")))
-        download_release_asset(asset, zip_path)
-
+        zip_path = os.path.join(temp_dir, "vASW-update.zip")
+        download_release_asset(asset, zip_path, job)
+        if job["cancel"]:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return
+        job["text"] = "Unpacking..."
         extract_dir = os.path.join(temp_dir, "extracted")
-        os.makedirs(extract_dir, exist_ok=True)
         with zipfile.ZipFile(zip_path, "r") as zip_file:
             zip_file.extractall(extract_dir)
-
         source_dir = find_extracted_app_dir(extract_dir)
         if source_dir is None:
-            settings_update_status_label.set_text("Bad update zip")
-            return
-
+            raise UpdateStopped("The download has no vASW.exe in it.")
         app_dir = os.path.dirname(sys.executable)
         keep_player_config(source_dir, app_dir)
-        script_path = write_update_batch(source_dir, app_dir, temp_dir)
-        settings_update_status_label.set_text("Restarting...")
-        subprocess.Popen(["cmd", "/c", "start", "", script_path], shell=False)
+        job["ready"] = write_update_batch(source_dir, app_dir, temp_dir)
+    except UpdateStopped as exc:
+        job["text"], job["failed"] = str(exc), True
+    except Exception as exc:
+        print(f"Update failed: {exc}")
+        job["text"], job["failed"] = f"Update failed: {str(exc)[:60]}", True
+
+
+def check_and_install_update():
+    """UPDATE: start fetching the newest version, unless that is already going on."""
+    global update_job
+    if update_job is not None and not update_job["failed"]:
+        return
+    update_job = {"text": "Checking...", "ready": None, "failed": False, "cancel": False, "shown": None}
+    Thread(target=run_update_job, args=(update_job,), daemon=True).start()
+
+
+def cancel_update():
+    global update_job
+    if update_job is not None:
+        update_job["cancel"] = True
+        settings_update_status_label.set_text("Update cancelled" if not update_job["failed"] else "Update not installed")
+        update_job = None
+
+
+def show_update_progress():
+    """Main loop: show how the update is going, and restart when it is ready."""
+    job = update_job
+    if job is None:
+        return
+    text = "Restarting..." if job["ready"] else job["text"]
+    if text != job["shown"]:
+        job["shown"] = text
+        settings_update_status_label.set_text(text)
+        update_popup_message.set_text(text)
+    if job["ready"]:
+        subprocess.Popen(["cmd", "/c", "start", "", job["ready"]], shell=False)
         stop_listen_audio()
         pygame.quit()
         sys.exit(0)
-    except Exception as exc:
-        settings_update_status_label.set_text("Update failed")
-        print(f"Update failed: {exc}")
+
 
 def set_settings_panel_visible(visible):
     global settings_panel_visible
@@ -21185,6 +21246,7 @@ while running:
     if not update_check_started and time.time() >= update_check_start_time:
         start_background_update_check()
     maybe_show_update_popup()
+    show_update_progress()
 
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
@@ -21718,6 +21780,7 @@ while running:
             if event.ui_element == update_popup_update_button:
                 check_and_install_update()
             if event.ui_element == update_popup_later_button:
+                cancel_update()
                 set_update_popup_visible(False)
             if event.ui_element == duplicate_contact_cancel_button:
                 set_duplicate_contact_popup_visible(False)

@@ -191,7 +191,7 @@ DIFAR_DETECTION_UPDATE_INTERVAL_SEC = 0.20
 DIFAR_HIDDEN_DETECTION_UPDATE_INTERVAL_SEC = 1.50
 DIFAR_DETECTION_UPDATE_JITTER_SEC = 0.45
 SOUND_SPEED_MPS = 1500.0
-APP_VERSION = "0.3.11"
+APP_VERSION = "0.3.13"
 GITHUB_OWNER = "DatDerpyWasTaken"
 GITHUB_REPO = "vASW"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -4214,6 +4214,13 @@ def find_extracted_app_dir(root_dir):
     return None
 
 
+def keep_player_config(source_dir, app_dir):
+    """Leave the player's config.json alone: drop the release's copy before the files are copied over."""
+    new_config = os.path.join(source_dir, "config.json")
+    if os.path.isfile(os.path.join(app_dir, "config.json")) and os.path.isfile(new_config):
+        os.remove(new_config)
+
+
 def write_update_batch(source_dir, app_dir, temp_dir):
     script_path = os.path.join(temp_dir, "apply_vasw_update.bat")
     exe_path = os.path.join(app_dir, "vASW.exe")
@@ -4276,6 +4283,7 @@ def check_and_install_update():
             return
 
         app_dir = os.path.dirname(sys.executable)
+        keep_player_config(source_dir, app_dir)
         script_path = write_update_batch(source_dir, app_dir, temp_dir)
         settings_update_status_label.set_text("Restarting...")
         subprocess.Popen(["cmd", "/c", "start", "", script_path], shell=False)

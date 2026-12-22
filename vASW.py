@@ -215,7 +215,7 @@ SERVER_CONTACT_AUTOSAVE_SECONDS = 300.0
 MULTIPLAYER_ID = str(uuid.uuid4())
 MULTIPLAYER_CALLSIGN = os.environ.get("COMPUTERNAME", "AIRCRAFT")[:12]
 MULTIPLAYER_AIRCRAFT_TYPE = "P8"
-MULTIPLAYER_AIRCRAFT_TYPES = ["P8", "P3", "C130", "C30J", "A400", "B350", "EH10", "H60", "SH60", "NH90", "AW139"]
+MULTIPLAYER_AIRCRAFT_TYPES = ["P8", "P3", "C130", "C30J", "A400", "B350", "EH10", "H60", "SH60", "NH90", "AW139", "SK HAS5", "SK HAS6"]
 MULTIPLAYER_PLAYER_TYPES = ["Aircraft", "Ship", "Submarine"]
 MULTIPLAYER_TEAMS = ["BLUFOR", "REDFOR", "Neutral"]
 CONTACT_TEAM_OPTIONS = ["BLUFOR", "REDFOR", "Neutral"]
@@ -4572,6 +4572,8 @@ def define_contact_from_row(row, override_duplicate=False, prompt_duplicate=True
 
     acoustic_class = resolved_internal_class if row.internal_type_entered == "Sub-surface" else ""
     contact_class = sub_classes.get(acoustic_class)
+    if contact_class is None and row.internal_type_entered == "Sub-surface":
+        contact_class = AkulaSubmarine  # "Unknown" and the like still make noise; same choice as when loading
     if contact_class is not None:
         sub_instance = contact_class(
             name=new_contact.name,
@@ -5826,9 +5828,32 @@ def buoy_depth_on_seabed(buoy, depth):
         water = sea_depth_at(*pix_to_latlong(buoy.x, buoy.y))
     except (AttributeError, TypeError):
         return depth
-    if water:
+    if water:  # 0 means the coarse grid shows land here, so the real depth isn't known
         depth = min(depth, max(0.0, water - 3.0))
     return depth
+
+
+BUOY_MIN_DEPTH_FT = 30
+BUOY_MAX_DEPTH_FT = 1500
+
+
+def read_buoy_depth(text, default):
+    """The depth typed in the launch bar, in feet, kept to what a buoy can do."""
+    try:
+        value = int(str(text).strip())
+    except ValueError:
+        return default
+    return max(BUOY_MIN_DEPTH_FT, min(BUOY_MAX_DEPTH_FT, value))
+
+
+def announce_buoy_depth(buoy):
+    """Say how deep the hydrophone went, and whether the seabed stopped it."""
+    wanted_ft = float(buoy.depth or 0)
+    actual_ft = buoy_depth_m(buoy) / 0.3048
+    if actual_ft < wanted_ft - 1:
+        notify(f"Buoy {buoy.channel}: shallow water, hydrophone at {actual_ft:.0f} ft (set to {wanted_ft:.0f} ft)", "warn")
+    else:
+        notify(f"Buoy {buoy.channel}: hydrophone at {actual_ft:.0f} ft", "info")
 
 
 def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, water_depth_m=None):
@@ -5947,6 +5972,7 @@ channel_array = [Channel(i) for i in range(1, 100)]
 channel_names = [f"{ch.channel_number}" for ch in channel_array]
 
 sono_selection = "SSQ-53D(DIFAR)"
+DIPPER_SELECTION = "TYPE 2069(DIPPER)"
 sono_channel = '1'
 displayed_channel = 1
 auto_buoy_enabled = False
@@ -5978,8 +6004,8 @@ arm_label = pygame_gui.elements.UILabel(
 )
 
 depth_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((340, 4), (50, 20)),
-    text="Depth",
+    relative_rect=pygame.Rect((332, 4), (66, 20)),
+    text="Depth ft",
     manager=manager,
     container=controls_panel
 )
@@ -6304,16 +6330,17 @@ def sync_bearing_lines_button_style():
     bearing_lines_button.rebuild()
 
 
-depth_dropdown = force_dropdown_up(pygame_gui.elements.UIDropDownMenu(
-    options_list=["90","400","1000"],
-    starting_option="90", 
-    relative_rect=pygame.Rect((350, 1028), (50, 30)),
-    manager=manager,
-    expansion_height_limit=140
-), 140)
+depth_entry = pygame_gui.elements.UITextEntryLine(
+    relative_rect=pygame.Rect((347, 1028), (56, 30)),
+    manager=manager
+)
+depth_entry.set_allowed_characters("numbers")
+depth_entry.set_text_length_limit(4)
+depth_entry.set_text("90")
+depth_entry.set_tooltip(f"Hydrophone depth in feet, {BUOY_MIN_DEPTH_FT}-{BUOY_MAX_DEPTH_FT}. Below the layer hears deep submarines better.")
 
 sonobuoy_dropdown = force_dropdown_up(pygame_gui.elements.UIDropDownMenu(
-    options_list=["SSQ-36B(XBT)","SSQ-53D(DIFAR)","STINGRAY(TORPEDO)","SSQ-62(DICASS)"], 
+    options_list=["SSQ-36B(XBT)","SSQ-53D(DIFAR)","STINGRAY(TORPEDO)","SSQ-62(DICASS)", DIPPER_SELECTION], 
     starting_option="SSQ-53D(DIFAR)", 
     relative_rect=pygame.Rect((410, 1028), (200, 30)),
     manager=manager,
@@ -6495,7 +6522,7 @@ for element in nav_elements:
 # === REGISTER LABELS ===
 register_ui_element(launch_label, pygame.Rect((20, 4), (150, 20)))
 register_ui_element(arm_label, pygame.Rect((180, 4), (150, 20)))
-register_ui_element(depth_label, pygame.Rect((340, 4), (50, 20)))
+register_ui_element(depth_label, pygame.Rect((332, 4), (66, 20)))
 register_ui_element(sonobuoy_label, pygame.Rect((400, 4), (200, 20)))
 register_ui_element(channel_label, pygame.Rect((610, 4), (100, 20)))
 register_ui_element(channel_range_label, pygame.Rect((610, 54), (320, 14)))
@@ -6509,7 +6536,7 @@ register_ui_element(auto_buoy_button, pygame.Rect((720, 26), (100, 30)))
 register_ui_element(auto_buoy_status_label, pygame.Rect((824, 31), (96, 20)))
 
 # === REGISTER DROPDOWNS ===
-register_ui_element(depth_dropdown, pygame.Rect((350, 1028), (50, 30)))
+register_ui_element(depth_entry, pygame.Rect((347, 1028), (56, 30)))
 register_ui_element(sonobuoy_dropdown, pygame.Rect((410, 1028), (200, 30)))
 register_ui_element(torpedo_mode_dropdown, pygame.Rect((730, 1028), (100, 30)))
 register_ui_element(torpedo_frequency_dropdown, pygame.Rect((840, 1028), (100, 30)))
@@ -6950,13 +6977,13 @@ spectrogram_marker_class_list = {
 }
 spectrogram_marker_frequencies = {
     ("Submarine", "Kilo"): [250, 1000, 1500],
-    ("Submarine", "Akula"): [350, 1500, 2500],
-    ("Submarine", "Delta IV"): [500, 2000, 2800],
-    ("Submarine", "Borei"): [300, 1500, 2500],
-    ("Submarine", "Yasen"): [500, 1700, 3000],
-    ("Submarine", "Astute"): [420, 1650, 3200],
-    ("Submarine", "Vanguard"): [280, 1250, 2300],
-    ("Submarine", "Trafalgar"): [380, 1450, 2700],
+    ("Submarine", "Akula"): [350, 620, 1500, 2500],
+    ("Submarine", "Delta IV"): [500, 640, 2000, 2800],
+    ("Submarine", "Borei"): [300, 680, 1500, 2500],
+    ("Submarine", "Yasen"): [500, 660, 1700, 3000],
+    ("Submarine", "Astute"): [420, 740, 1650, 3200],
+    ("Submarine", "Vanguard"): [280, 700, 1250, 2300],
+    ("Submarine", "Trafalgar"): [380, 720, 1450, 2700],
     ("Submarine", "Emitter"): [500, 1000, 1500],
     ("Mil Surface", "Destroyer"): [120, 245, 980, 1850, 2400],
     ("Mil Surface", "Frigate"): [105, 215, 820, 1650, 2400],
@@ -8139,6 +8166,275 @@ class Active_Sonobuoy(pygame.sprite.Sprite):
 
         # Return in kHz
         return ((f_range_hz + f_doppler_hz) / 1e3) / 10
+
+
+# --- Plessey Type 2069 dipping sonar (Sea King HAS5/HAS6) ---
+# The helicopter hovers at about 40 ft and lowers the sonar body on a 700 ft
+# cable. The cable is measured from the aircraft, so 660 ft is the deepest it
+# gets at a 40 ft hover. Range, pulse and winch figures are game values.
+DIPPER_AIRCRAFT = ("SK HAS5", "SK HAS6")
+DIPPER_HOVER_FT = 40.0
+DIPPER_HOVER_MIN_FT = 20.0
+DIPPER_HOVER_MAX_FT = 60.0
+DIPPER_HOVER_MAX_KT = 10.0
+DIPPER_BREAK_FT = 80.0  # past these the sonar is winched in by itself
+DIPPER_BREAK_KT = 15.0
+DIPPER_BREAK_GRACE_S = 3.0
+DIPPER_CABLE_FT = 700.0
+DIPPER_WINCH_FT_S = 15.0
+DIPPER_RANGE_NM = 8.0
+DIPPER_SEND_SECONDS = 0.5
+DIPPER_LOST_SECONDS = 10.0  # the host drops another player's sonar after this silence
+
+
+class DippingSonar(Active_Sonobuoy):
+    """Active sonar on a cable. It follows the aircraft and pings when the winch is still."""
+
+    def __init__(self, position, image, i, channel, owner=""):
+        super().__init__(position, 0.0, image, i, channel, 9.3, 9.5, 1.0, 200)
+        self.blank_icon = image
+        self.gap_time = 3
+        self.max_range_nm = DIPPER_RANGE_NM
+        self.echo_hold_s = self.gap_time + 1.0  # keep the contact on the map between pings
+        self.owner = str(owner)
+        self.winch = "LOWERING"  # LOWERING, RAISING or "" when still
+        self.recovering = False
+        self.last_heard = time.time()
+        self.last_seq = 0.0
+
+    def set_channel(self, channel):
+        """The host gave it another channel: keep any display that shows it."""
+        for slot in spectrogram_slot_array:
+            if str(slot.selected) == str(self.channel):
+                slot.selected = channel
+        self.channel = channel
+        self.icon_image = self.blank_icon.copy()
+        text = font.render(str(channel), False, self.colour)
+        self.label = pygame.transform.scale(text, (text.get_width() * 1.1, text.get_height() * 1.3))
+
+    def generate_active_sonar_ping(self):
+        if self.winch:
+            self.sweep_start_time = time.time()
+            return False, self.start_khz * 1000, 0, 0
+        return super().generate_active_sonar_ping()
+
+
+own_dipper = None
+dipper_fix = None  # (time, lat, lon) for the aircraft's speed
+dipper_speed_kt = None
+dipper_unsteady_since = None
+dipper_last_send = 0.0
+
+
+def aircraft_height_ft():
+    """Height above the sea, or None if the simulator hasn't said."""
+    value = plane_altitude_ft if xplane != 1 and plane_altitude_ft is not None else alt
+    return None if value is None else float(value)
+
+
+def update_dipper_speed():
+    """Speed over the sea from the positions, so it works with both simulators."""
+    global dipper_fix, dipper_speed_kt
+    now = time.time()
+    if dipper_fix is None or now - dipper_fix[0] > 10.0:
+        dipper_fix, dipper_speed_kt = (now, float(lat), float(long)), None
+        return
+    elapsed = now - dipper_fix[0]
+    if elapsed >= 1.0:
+        dipper_speed_kt = haversine(dipper_fix[1], dipper_fix[2], float(lat), float(long)) * 3600.0 / elapsed
+        dipper_fix = (now, float(lat), float(long))
+
+
+def dipper_deploy_problem():
+    """Why the sonar can't be lowered now, or None."""
+    if player_is_ship_or_sub() or dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE) not in DIPPER_AIRCRAFT:
+        return "Type 2069 is only on the Sea King. Set AIRCRAFT to SK HAS5 or SK HAS6 in the menu."
+    height = aircraft_height_ft()
+    if height is None or not DIPPER_HOVER_MIN_FT <= height <= DIPPER_HOVER_MAX_FT:
+        now_at = "unknown" if height is None else f"{height:.0f} ft"
+        return f"Hover at {DIPPER_HOVER_FT:.0f} ft to lower the sonar (now {now_at})."
+    if dipper_speed_kt is None:
+        return "Checking the hover: try again in a moment."
+    if dipper_speed_kt > DIPPER_HOVER_MAX_KT:
+        return f"Too fast to lower the sonar: {dipper_speed_kt:.0f} kt, {DIPPER_HOVER_MAX_KT:.0f} kt at most."
+    if not sea_depth_at(float(lat), float(long)) and point_is_land(float(lat), float(long)):
+        return "The sonar can't be lowered over land."
+    if not displayed_channel:
+        return "No free channel for the sonar."
+    return None
+
+
+def toggle_dipping_sonar():
+    """LAUNCH with the Type 2069 selected: lower it, or winch it in."""
+    global own_dipper, dipper_last_send, dipper_unsteady_since
+    if own_dipper is not None:
+        own_dipper.recovering = not own_dipper.recovering
+        notify("Raising the sonar." if own_dipper.recovering else "Lowering the sonar.", "info")
+        return
+    problem = dipper_deploy_problem()
+    if problem:
+        notify(problem, "warn")
+        return
+    channel = int(displayed_channel)
+    own_dipper = DippingSonar(latlong_to_pix(float(lat), float(long)), sonoS_surface, len(active_sono_array), channel, MULTIPLAYER_ID)
+    active_sono_array.append(own_dipper)
+    dipper_unsteady_since = None
+    dipper_last_send = 0.0
+    ensure_sono_channel_option(channel)
+    advance_displayed_channel_after_launch(channel)
+    for slot in spectrogram_slot_array:
+        slot.update_ui()
+    notify(f"Type 2069 going down on channel {channel}.", "info")
+
+
+def dipper_goal_ft(dipper, height_ft):
+    """Depth ordered, limited by the cable and the seabed."""
+    if dipper.recovering:
+        return 0.0
+    goal = min(float(depth), max(0.0, DIPPER_CABLE_FT - max(0.0, height_ft)))
+    return min(goal, buoy_depth_on_seabed(dipper, goal * 0.3048) / 0.3048)
+
+
+def update_dipping_sonar(dt_seconds):
+    """Keep the player's own sonar under the aircraft and work the winch."""
+    global dipper_unsteady_since, dipper_last_send
+    if player_is_ship_or_sub() and own_dipper is None:
+        return
+    update_dipper_speed()
+    dipper = own_dipper
+    if dipper is None:
+        return
+    if not any(item is dipper for item in active_sono_array):
+        active_sono_array.append(dipper)
+    now = time.time()
+    dipper.x, dipper.y = latlong_to_pix(float(lat), float(long))
+    dipper.rect.x, dipper.rect.y = dipper.x, dipper.y
+    height = aircraft_height_ft() or 0.0
+    unsteady = (
+        height > DIPPER_BREAK_FT or (dipper_speed_kt or 0.0) > DIPPER_BREAK_KT or
+        player_is_ship_or_sub() or dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE) not in DIPPER_AIRCRAFT
+    )
+    if not unsteady:
+        dipper_unsteady_since = None
+    elif dipper_unsteady_since is None:
+        dipper_unsteady_since = now
+    elif now - dipper_unsteady_since >= DIPPER_BREAK_GRACE_S and not dipper.recovering:
+        dipper.recovering = True
+        notify("Hover broken: raising the sonar.", "warn")
+    goal = dipper_goal_ft(dipper, height)
+    # A foot of slack, so a bobbing hover doesn't keep stopping the pings.
+    if abs(goal - dipper.depth) > (1.0 if not dipper.winch else 0.01):
+        dipper.winch = "LOWERING" if goal > dipper.depth else "RAISING"
+        dipper.depth = approach_value(dipper.depth, goal, DIPPER_WINCH_FT_S * max(0.0, dt_seconds))
+    else:
+        dipper.winch = ""
+    if dipper.recovering and dipper.depth <= 0.0:
+        stow_dipping_sonar()
+        return
+    if multiplayer_role == "JOIN" and now - dipper_last_send >= DIPPER_SEND_SECONDS:
+        dipper_last_send = now
+        send_dipper_state(True)
+
+
+def stow_dipping_sonar():
+    """The sonar is back aboard: free its channel."""
+    global own_dipper
+    dipper, own_dipper = own_dipper, None
+    if multiplayer_role == "JOIN":
+        send_dipper_state(False, dipper)
+    remove_dipping_sonar(dipper)
+    notify("Sonar aboard.", "ok")
+
+
+def remove_dipping_sonar(dipper):
+    global active_sono_array, multiplayer_last_state_broadcast
+    active_sono_array = [item for item in active_sono_array if item is not dipper]
+    channel = str(dipper.channel)
+    if int(dipper.channel) not in deployed_sonobuoy_channels() and channel in sono_channel_array:
+        sono_channel_array.remove(channel)
+    update_launch_channel_pool()
+    for slot in spectrogram_slot_array:
+        if str(slot.selected) == channel and channel not in sono_channel_array:
+            slot.selected = None
+        slot.update_ui()
+        slot.sync_listen_button_style()
+    multiplayer_last_state_broadcast = 0.0
+
+
+def send_dipper_state(active, dipper=None):
+    """Tell the host where this player's sonar is."""
+    dipper = dipper or own_dipper
+    if multiplayer_host_seen is None:
+        return
+    sock = ensure_multiplayer_socket()
+    if sock is None:
+        return
+    dip_lat, dip_lon = pix_to_latlong(dipper.x, dipper.y)
+    payload = json.dumps({
+        "kind": "vASW-action", "id": MULTIPLAYER_ID, "action": "dip", "active": active,
+        "channel": int(dipper.channel), "lat": dip_lat, "lon": dip_lon,
+        "depth": float(dipper.depth), "winch": dipper.winch, "seq": time.time()
+    }).encode("utf-8")
+    try:
+        if active:  # another follows shortly, so a lost one doesn't matter
+            send_multiplayer_payload(sock, payload, "dipping sonar")
+        else:
+            send_multiplayer_action_payload(sock, payload, "dipping sonar")
+    except OSError as exc:
+        print(f"[MP] dipping sonar update failed: {exc}")
+
+
+dipper_closed_seq = {}  # player -> newest message handled, so a late one can't bring a stowed sonar back
+
+
+def apply_multiplayer_dip(packet):
+    """Host: another player's dipping sonar."""
+    try:
+        owner = str(packet["id"])
+        seq, dip_lat, dip_lon, dip_depth = (float(packet[key]) for key in ("seq", "lat", "lon", "depth"))
+        channel = int(packet["channel"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return
+    if not all(math.isfinite(value) for value in (seq, dip_lat, dip_lon, dip_depth)) or owner == MULTIPLAYER_ID:
+        return
+    if abs(dip_lat) > 90.0 or abs(dip_lon) > 180.0 or seq <= dipper_closed_seq.get(owner, 0.0):
+        return
+    dipper_closed_seq[owner] = seq
+    dipper = next((item for item in active_sono_array if getattr(item, "owner", None) == owner), None)
+    if not packet.get("active"):
+        if dipper is not None:
+            remove_dipping_sonar(dipper)
+        return
+    if dipper is None:
+        update_multiplayer_channel_assignments()
+        allowed = channel_range_for_player(owner)
+        if not allowed[0] <= channel <= allowed[1] or channel in deployed_sonobuoy_channels():
+            channel = first_available_channel_in_range(allowed)
+            if channel is None:
+                return
+        dipper = DippingSonar(latlong_to_pix(dip_lat, dip_lon), sonoS_surface, len(active_sono_array), channel, owner)
+        active_sono_array.append(dipper)
+        ensure_sono_channel_option(channel)
+        reserve_sono_channel(channel)
+        for slot in spectrogram_slot_array:
+            slot.update_ui()
+    dipper.x, dipper.y = latlong_to_pix(dip_lat, dip_lon)
+    dipper.rect.x, dipper.rect.y = dipper.x, dipper.y
+    dipper.depth = max(0.0, min(DIPPER_CABLE_FT, dip_depth))
+    winch = str(packet.get("winch", ""))
+    dipper.winch = winch if winch in ("LOWERING", "RAISING") else ""
+    dipper.last_heard = time.time()
+
+
+def drop_lost_dippers():
+    """Host: a player who left can't winch their sonar in."""
+    if not multiplayer_is_host_role():
+        return
+    for item in list(active_sono_array):
+        if isinstance(item, DippingSonar) and item is not own_dipper and time.time() - item.last_heard > DIPPER_LOST_SECONDS:
+            remove_dipping_sonar(item)
+
+
 class Sonobuoy(pygame.sprite.Sprite):
     """Passive buoy: listens for contact tones and draws bearing uncertainty."""
 
@@ -8154,7 +8450,7 @@ class Sonobuoy(pygame.sprite.Sprite):
         self.line = None
         self.rect.x = position[0]
         self.rect.y = position[1]
-        self.depth = None
+        self.depth = depth
         self.corrected_range = None
         self.array_position = None
         self.db = None
@@ -9110,7 +9406,7 @@ class SpectrogramSlot:
             self.channel_dropdown.show()
             self.scuttle_button.show()
 
-            depth_dropdown.show()
+            depth_entry.show()
             launch_button.show()
             arm_button.show()
             auto_buoy_button.show()
@@ -9152,7 +9448,7 @@ class SpectrogramSlot:
             self.channel_dropdown.hide()
             self.scuttle_button.hide()
             self.toggle_range_circle_button.hide()
-            depth_dropdown.hide()
+            depth_entry.hide()
             launch_button.hide()
             arm_button.hide()
             auto_buoy_button.hide()
@@ -9509,6 +9805,15 @@ class SpectrogramSlot:
         now = time.time()
         total_cycle = active_sono.sweep_time + active_sono.gap_time
         elapsed = (now - active_sono.sweep_start_time) % total_cycle
+        if getattr(active_sono, "winch", ""):
+            return {
+                "state": active_sono.winch,
+                "freq_hz": 0,
+                "source_db": 0,
+                "progress": 0,
+                "cycle_elapsed": 0,
+                "total_cycle": total_cycle
+            }
 
         if elapsed > active_sono.sweep_time:
             listen_elapsed = elapsed - active_sono.sweep_time
@@ -9603,8 +9908,8 @@ class SpectrogramSlot:
         title_font = scaled_sys_font(14, bold=True)
 
         pygame.draw.rect(data_Surface, panel_colour, slot_rect, 1)
-        header = title_font.render(f"ACTIVE DICASS  CH {active_sono.channel}", False, panel_colour)
-        data_Surface.blit(header, (slot_rect.x + 12, slot_rect.y + 30))
+        header = title_font.render(f"{'TYPE 2069' if isinstance(active_sono, DippingSonar) else 'ACTIVE DICASS'}  CH {active_sono.channel}", False, panel_colour)
+        data_Surface.blit(header, (slot_rect.x + 12, slot_rect.y + 58))
 
         rows = [
             f"State: {status['state']}",
@@ -9613,15 +9918,15 @@ class SpectrogramSlot:
             f"Cycle: {status['cycle_elapsed']:.1f}/{status['total_cycle']:.1f}s",
             f"Nearest contact: {nearest_text}",
             f"Layer: {local_water().layer_band()[0]:.0f}-{local_water().layer_band()[1]:.0f} m  Bottom clutter: {clutter_level:.1f} dB",
-            f"Depth: {active_sono.depth} ft",
+            f"Depth: {buoy_depth_m(active_sono) / 0.3048:.0f} ft",
             f"Lat {lat:.4f}  Lon {lon:.4f}"
         ]
 
         for i, text in enumerate(rows):
             label = small_font.render(text, False, (235, 235, 235))
-            data_Surface.blit(label, (slot_rect.x + 12, slot_rect.y + 50 + i * 12))
+            data_Surface.blit(label, (slot_rect.x + 12, slot_rect.y + 80 + i * 12))
 
-        bar_rect = pygame.Rect(slot_rect.x + 220, slot_rect.y + 32, 230, 8)
+        bar_rect = pygame.Rect(slot_rect.x + 220, slot_rect.y + 62, 230, 8)
         pygame.draw.rect(data_Surface, (35, 40, 42), bar_rect)
         fill_rect = bar_rect.copy()
         fill_rect.width = int(bar_rect.width * max(0, min(1, status["progress"])))
@@ -10064,6 +10369,8 @@ def sub_speed_noise_db(contact, label):
     speed = max(0.0, float(getattr(contact, "speed", 0.0) or 0.0))
     if speed <= SUB_QUIET_SPEED_KT:
         return 0.0
+    if label == REACTOR_TONE_LABEL:
+        return 5.0 * math.log10(speed / SUB_QUIET_SPEED_KT)
     rise = math.log10(speed / SUB_QUIET_SPEED_KT)
     if label == "Cavitation":
         # Water pressure stops bubbles forming, so a deep sub can go faster first.
@@ -10079,7 +10386,11 @@ def sub_speed_noise_db(contact, label):
 def set_contact_acoustic_scale(contact, reduction_db):
     ensure_contact_base_tones(contact)
     for tone, base_db in zip(contact.tones, contact.base_tone_dbs):
-        tone.db = max(25.0, base_db - reduction_db + sub_speed_noise_db(contact, tone.label))
+        if tone.label == REACTOR_TONE_LABEL:
+            reduction = 0.0  # the plant can't be shut down, not even for silent running
+        else:
+            reduction = reduction_db
+        tone.db = max(25.0, base_db - reduction + sub_speed_noise_db(contact, tone.label))
 
 
 def print_sub_behaviour(contact, state_key, message):
@@ -10184,15 +10495,19 @@ def seabed_path(lat1, lon1, lat2, lon2):
         + heights[r0 + 1, c0] * fr * (1 - fc) + heights[r0 + 1, c0 + 1] * fr * fc
     )
     depths = np.maximum(0.0, -height)
-    edge = min(0.45, SEABED_END_NM / max(distance_nm, 0.01))
+    edge = SEABED_END_NM / max(distance_nm, 0.01)
     middle = depths[(share > edge) & (share < 1.0 - edge)]
     if middle.size == 0:
-        middle = depths
-    found = {
-        "shallowest": float(middle.min()),
-        "mean": float(depths.mean()),
-        "land": bool((middle <= 1.0).any()),
-    }
+        # Too close for the grid to know what lies between: nothing blocks it.
+        deepest = float(depths.max())
+        found = {"shallowest": deepest, "mean": deepest, "land": False, "close": True}
+    else:
+        found = {
+            "shallowest": float(middle.min()),
+            "mean": float(depths.mean()),
+            "land": bool((middle <= 1.0).any()),
+            "close": False,
+        }
     seabed_path_cache[key] = found
     return found
 
@@ -10207,6 +10522,10 @@ def seabed_path_loss(path, distance_nmi, freq_hz, source_depth_m=0, receiver_dep
     freq_hz = max(1.0, float(freq_hz))
     mean = max(5.0, path["mean"])
     shallowest = max(2.0, path["shallowest"])
+    if path.get("close"):
+        # Both ends are in the water, so it is at least as deep as they are.
+        deepest_end = max(float(source_depth_m or 0), float(receiver_depth_m or 0))
+        mean, shallowest = max(mean, deepest_end), max(shallowest, deepest_end)
     loss = 0.0
     # In shallow water the sound keeps hitting the bottom and loses some each time. High tones lose more.
     if mean < DEEP_WATER_M:
@@ -10351,6 +10670,8 @@ def update_submarine_reactions(dt_seconds):
         nearest_dicass_nm = None
         active_dicass_close = False
         for active_sono in active_sono_array:
+            if getattr(active_sono, "winch", ""):
+                continue  # not pinging, so the sub can't hear it
             active_pos = pygame.Vector2(active_sono.x, active_sono.y)
             distance_nm = world_distance_nm(contact_pos, active_pos)
             if nearest_dicass_nm is None or distance_nm < nearest_dicass_nm:
@@ -12219,6 +12540,24 @@ def ensure_random_whales(min_count=5):
     return generate_random_whales(count=missing_count, origin=origin)
 
 
+# Nuclear boats must keep cooling the reactor, so this is there even when stopped.
+REACTOR_TONE_LABEL = "Reactor"
+REACTOR_TONES = {  # class: (Hz, dB)
+    "Akula": (620, 90),
+    "Delta IV": (640, 96),
+    "Borei": (680, 86),
+    "Yasen": (660, 86),
+    "Astute": (740, 83),
+    "Vanguard": (700, 85),
+    "Trafalgar": (720, 88),
+}
+
+
+def add_reactor_tone(contact, profile_name):
+    freq, db = REACTOR_TONES[profile_name]
+    contact.tones.append(Tone(freq=freq, db=db, label=REACTOR_TONE_LABEL, harmonics=2, harmonic_drop=8))
+
+
 class KiloSubmarine(Contact):
     def __init__(self,name, contact_lat, contact_long, speed, depth, bearing):
         super().__init__("Kilo", [], contact_lat, contact_long, speed, depth, bearing)
@@ -12258,6 +12597,7 @@ class AkulaSubmarine(Contact):
             Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
         ]
         apply_blade_count_metadata(self, "Akula")
+        add_reactor_tone(self, "Akula")
 
 
 class DeltaIVSubmarine(Contact):
@@ -12278,6 +12618,7 @@ class DeltaIVSubmarine(Contact):
             Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
         ]
         apply_blade_count_metadata(self, "Delta IV")
+        add_reactor_tone(self, "Delta IV")
 
 
 class BoreiSubmarine(Contact):
@@ -12298,6 +12639,7 @@ class BoreiSubmarine(Contact):
             Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
         ]
         apply_blade_count_metadata(self, "Borei")
+        add_reactor_tone(self, "Borei")
 
 
 class YasenSubmarine(Contact):
@@ -12317,6 +12659,7 @@ class YasenSubmarine(Contact):
             Tone(freq=self.pump_noise, db=self.pump_noise_db, label="Pump", harmonics=2, harmonic_drop=4),
             Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)]
         apply_blade_count_metadata(self, "Yasen")
+        add_reactor_tone(self, "Yasen")
 # mathsy variables for acoustic formulas
 
 class AstuteSubmarine(Contact):
@@ -12338,6 +12681,7 @@ class AstuteSubmarine(Contact):
             Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
         ]
         apply_blade_count_metadata(self, "Astute")
+        add_reactor_tone(self, "Astute")
 
 
 class VanguardSubmarine(Contact):
@@ -12359,6 +12703,7 @@ class VanguardSubmarine(Contact):
             Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
         ]
         apply_blade_count_metadata(self, "Vanguard")
+        add_reactor_tone(self, "Vanguard")
 
 
 class TrafalgarSubmarine(Contact):
@@ -12380,6 +12725,7 @@ class TrafalgarSubmarine(Contact):
             Tone(freq=self.cav_noise, db=self.cav_noise_db, label="Cavitation", harmonics=1)
         ]
         apply_blade_count_metadata(self, "Trafalgar")
+        add_reactor_tone(self, "Trafalgar")
 
 
 class BUTECEmitter(Contact):
@@ -12596,8 +12942,8 @@ def iter_passive_active_difar_detections(sono_lat, sono_lon):
             continue
         freq_hz = float(getattr(active_sono, "current_freq_hz", 0.0) or 0.0)
         source_db = float(getattr(active_sono, "current_source_db", 0.0) or 0.0)
-        if freq_hz <= 0 or source_db <= 0:
-            continue
+        if freq_hz <= 0 or source_db <= 0 or freq_hz > fs / 2:
+            continue  # silent, or too high for a DIFAR to hear
         source_lat, source_lon = pix_to_latlong(active_sono.x, active_sono.y)
         detection = build_passive_difar_emitter_detection(
             active_sono,
@@ -15821,6 +16167,8 @@ def buoy_to_mp(buoy, kind):
             "sweep_time": float(getattr(buoy, "sweep_time", 7.0)),
             "source_db": float(getattr(buoy, "source_db", 200.0))
         })
+        if isinstance(buoy, DippingSonar):
+            data.update({"sonar": "2069", "owner": buoy.owner, "winch": buoy.winch})
     return data
 
 
@@ -16420,7 +16768,22 @@ def apply_multiplayer_state(packet):
     for index, item in enumerate(packet.get("active_sonobuoys", [])):
         try:
             channel = int(item.get("channel", 0))
-            if channel in existing_active_sonos:
+            is_dipper = item.get("sonar") == "2069"
+            if is_dipper and item.get("owner") == MULTIPLAYER_ID:
+                # This player's own: it is moved here, and the host only picks its channel.
+                if own_dipper is not None:
+                    if own_dipper.channel != channel:
+                        own_dipper.set_channel(channel)
+                continue
+            if isinstance(existing_active_sonos.get(channel), DippingSonar) != is_dipper:
+                existing_active_sonos.pop(channel, None)  # the channel was used again for something else
+            if is_dipper:
+                buoy = existing_active_sonos.get(channel) or DippingSonar((0, 0), sonoS_surface, index, channel)
+                buoy.owner = str(item.get("owner", ""))
+                buoy.winch = str(item.get("winch", ""))
+                buoy.x = buoy.rect.x = float(item.get("x", 0.0))
+                buoy.y = buoy.rect.y = float(item.get("y", 0.0))
+            elif channel in existing_active_sonos:
                 buoy = existing_active_sonos[channel]
                 buoy.x = float(item.get("x", 0.0))
                 buoy.y = float(item.get("y", 0.0))
@@ -16448,6 +16811,10 @@ def apply_multiplayer_state(packet):
             synced_channels.add(str(channel))
         except (TypeError, ValueError):
             continue
+
+    if own_dipper is not None:
+        active_sono_array.append(own_dipper)
+        synced_channels.add(str(own_dipper.channel))
 
     torp_array = []
     for item in packet.get("torpedoes", []):
@@ -16677,6 +17044,8 @@ def handle_multiplayer_packet(packet, addr, now):
             return
         if multiplayer_is_host_role() and packet.get("action") == "launch":
             apply_multiplayer_launch_action(packet)
+        elif multiplayer_is_host_role() and packet.get("action") == "dip":
+            apply_multiplayer_dip(packet)
         elif multiplayer_is_host_role() and packet.get("action") == "contacts":
             apply_multiplayer_contact_contribution(packet)
         elif multiplayer_is_host_role() and packet.get("action") == "hf_order":
@@ -20621,6 +20990,11 @@ while running:
 
 
 
+        if event.type in (pygame_gui.UI_TEXT_ENTRY_CHANGED, pygame_gui.UI_TEXT_ENTRY_FINISHED) and event.ui_element == depth_entry:
+            depth = read_buoy_depth(depth_entry.get_text(), depth)
+            if event.type == pygame_gui.UI_TEXT_ENTRY_FINISHED:
+                depth_entry.set_text(str(depth))
+
         if hasattr(pygame_gui, "UI_TEXT_ENTRY_CHANGED") and event.type == pygame_gui.UI_TEXT_ENTRY_CHANGED:
             if event.ui_element in (nav_heading_entry, nav_speed_entry, nav_depth_entry):
                 if event.ui_element == nav_heading_entry:
@@ -21411,6 +21785,14 @@ while running:
                             continue
 
                         channel_number_to_return = int(slot.selected)
+                        if isinstance(slot.get_active_sonobuoy_for_slot(), DippingSonar):
+                            # It's on a cable, so winch it in. Only its own aircraft can.
+                            if own_dipper is not None and int(own_dipper.channel) == channel_number_to_return:
+                                if not own_dipper.recovering:
+                                    toggle_dipping_sonar()
+                            else:
+                                notify("That dipping sonar belongs to another player.", "warn")
+                            continue
                         
 
 
@@ -21445,6 +21827,12 @@ while running:
                 if sono_selection != None:
                     if not player_pos_known:
                         notify("No position from the simulator yet, so nothing can be launched.", "warn")
+                        continue
+                    if sono_selection == DIPPER_SELECTION:
+                        toggle_dipping_sonar()
+                        continue
+                    if not sonoArmed:
+                        notify("Nothing launched: press ARM first.", "warn")
                         continue
                     if multiplayer_role == "JOIN":
                         if send_multiplayer_launch_request():
@@ -21565,9 +21953,6 @@ while running:
                     generate_search_pattern()
                 if xbt_panel_select_dropdown is not None and event.ui_element == xbt_panel_select_dropdown:
                     xbt_panel_selected_label = event.text if event.text in xbt_profiles else None
-                if event.ui_element == depth_dropdown:       
-                    depth_str = event.text
-                    depth = int(depth_str.replace("FT", ""))  # e.g. 400
                 if event.ui_element == sonobuoy_dropdown:
                     sono_selection = event.text
                     sync_torpedo_control_visibility()
@@ -21690,8 +22075,9 @@ while running:
         update_search_progress()
         update_permanent_ownship_sonar()
         update_manual_deck_lock()
-        
+        update_dipping_sonar(dt)
 
+    drop_lost_dippers()
     update_multiplayer()
     update_host_civilian_traffic()
     update_website_ships()
@@ -21733,6 +22119,7 @@ while running:
             active_sono = Active_Sonobuoy(active_world_pos,depth, sonoS_surface,len(sono_array),sono_channel,2,3,7,200)
             print(displayed_channel, sono_channel)
             active_sono_array.append(active_sono)
+            announce_buoy_depth(active_sono)
 
             sonoArmed = False
             sync_arm_button_style()
@@ -21753,6 +22140,7 @@ while running:
             spectrogram_ui = SpectrogramUI(sono)
             spectro_array.append(spectrogram_ui)
             sono_array.append(sono)
+            announce_buoy_depth(sono)
 
 
 
@@ -21870,7 +22258,7 @@ while running:
             clutter_db = bottom_clutter_db(dist, active_depth, current_freq_khz, sea_depth_at(active_lat, active_lon) or None)
             contact.active_echo_db = echo_db
             contact.active_clutter_db = clutter_db
-            if transmitting and dist < 5 and echo_db >= clutter_db + 3.0:
+            if transmitting and dist < getattr(active_sono, "max_range_nm", 5.0) and echo_db >= clutter_db + 3.0:
                 render_x,render_y = map_layer.translate_point(latlong_to_pix(contact_latlong[0],contact_latlong[1]))
                 mark_contact_detected_unknown(contact)
                 if display_mode == "MAP":
@@ -21880,7 +22268,7 @@ while running:
                         (render_x, render_y),
                         map_layer.zoom
                     )
-                contact.active_detected_until = time.time() + 1.0
+                contact.active_detected_until = max(getattr(contact, "active_detected_until", 0.0), time.time() + getattr(active_sono, "echo_hold_s", 1.0))
                 
 
 

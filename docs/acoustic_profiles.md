@@ -18,27 +18,38 @@ Source levels also get a small random jitter of about +/-2 dB. Flow noise is sti
 | Akula | Propeller | 350 | 97.5 | 3 | 6 | 9 kt |
 | Akula | Pump | 1500 | 87.5 | 2 | 4 | 9 kt |
 | Akula | Cavitation | 2500 | 95 | 1 | default | 9 kt |
+| Akula | Reactor | 620 | 90 | 2 | 8 | 9 kt |
 | Delta IV | Propeller | 500 | 107.5 | 3 | 6 | 10 kt |
 | Delta IV | Pump | 2000 | 97.5 | 2 | 4 | 10 kt |
 | Delta IV | Cavitation | 2800 | 102.5 | 1 | default | 10 kt |
+| Delta IV | Reactor | 640 | 96 | 2 | 8 | 10 kt |
 | Borei | Propeller | 300 | 92.5 | 3 | 6 | 12 kt |
 | Borei | Pump | 1500 | 82.5 | 2 | 4 | 12 kt |
 | Borei | Cavitation | 2500 | 90 | 1 | default | 12 kt |
+| Borei | Reactor | 680 | 86 | 2 | 8 | 12 kt |
 | Yasen | Propeller | 500 | 95 | 3 | 6 | 14 kt |
 | Yasen | Pump | 1700 | 82.5 | 2 | 4 | 14 kt |
 | Yasen | Cavitation | 3000 | 87.5 | 1 | default | 14 kt |
+| Yasen | Reactor | 660 | 86 | 2 | 8 | 14 kt |
 | Astute | Pump-jet | 420 | 88 | 2 | 8 | 16 kt |
 | Astute | Pump | 1650 | 78 | 2 | 4 | 16 kt |
 | Astute | Cavitation | 3200 | 84 | 1 | default | 16 kt |
+| Astute | Reactor | 740 | 83 | 2 | 8 | 16 kt |
 | Vanguard | Pump-jet | 280 | 91 | 2 | 8 | 13 kt |
 | Vanguard | Pump | 1250 | 81 | 2 | 4 | 13 kt |
 | Vanguard | Cavitation | 2300 | 86 | 1 | default | 13 kt |
+| Vanguard | Reactor | 700 | 85 | 2 | 8 | 13 kt |
 | Trafalgar | Pump-jet | 380 | 94 | 3 | 7 | 11 kt |
 | Trafalgar | Pump | 1450 | 85 | 2 | 4 | 11 kt |
 | Trafalgar | Cavitation | 2700 | 90 | 1 | default | 11 kt |
+| Trafalgar | Reactor | 720 | 88 | 2 | 8 | 11 kt |
 | Emitter | Propeller | 500 | 100 | 3 | 6 | 0 kt |
 | Emitter | Pump | 1000 | 100 | 2 | 4 | 0 kt |
 | Emitter | Cavitation | 1500 | 100 | 1 | default | 0 kt |
+
+The reactor tone is on nuclear boats only. It stays at full level when the boat is stopped or running silent, and rises slightly above 8 kt.
+
+Subs added with the class Unknown, Illegal or Submerged use the Akula profile.
 
 British classes (Astute, Vanguard, Trafalgar) replace the old generic "American" class; saved contacts using "American" load as Astute. These are game-balance values, not real signatures.
 
@@ -100,5 +111,6 @@ The contact creation menu has `Whale`, `Dolphin`, and `Krill` under `Biological`
 | Source | Tone | Base Hz | dB | Harmonics | Harmonic drop |
 | --- | --- | ---: | ---: | ---: | ---: |
 | DICASS ping contact | FMCW sweep | current DICASS sweep frequency | current source level | default | default |
+| Type 2069 dipping sonar ping | FMCW sweep | 9300-9500, ends at 10450-10650 | 200 | default | default |
 | Torpedo runner | Torpedo Runner | `650 + speed_kt * 8` | 108 | 2 | 7 |
 | Torpedo explosion | Torpedo Explosion | 120 | 145 | default | default |

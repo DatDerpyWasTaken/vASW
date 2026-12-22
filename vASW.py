@@ -3960,7 +3960,7 @@ register_ui_element(settings_injector_button, pygame.Rect((1524, 360), (372, 30)
 token_entries = {}
 token_clear_buttons = {}
 _token_widgets = []
-for _token_name, _token_label, _token_y in (("hf", "HF (OPT.)", 436), ("subs", "TOKEN", 400)):
+for _token_name, _token_label, _token_y in (("hf", "HF (OPT.)", 436), ("subs", "SUB (OPT.)", 400)):
     _token_widgets.append(pygame_gui.elements.UILabel(
         relative_rect=pygame.Rect((1524, _token_y + 2), (110, 24)), text=_token_label, manager=manager
     ))
@@ -11391,7 +11391,7 @@ def apply_ship_source_filter():
     """Show one ship source only: website ships, or local ships, never both."""
     global multiplayer_last_state_broadcast
     for contact in list(contacts):
-        # A website sub is only real while the private feed is tracking it.
+        # A website sub is only real while the feed is tracking it.
         if getattr(contact, "source", "") == "WebSub" and not getattr(contact, "mp_from_server", False):
             record = website_subs_state.get(getattr(contact, "website_sub_id", ""))
             if record is None or record["contact"] is not contact:
@@ -11460,19 +11460,21 @@ def set_website_ship_source(enabled):
 
 
 # ---------------------------------------------------------------------------
-# Website submarines (private)
+# Website submarines
 # ---------------------------------------------------------------------------
-# Staff place submarines on the website; a personal token unlocks them. The
+# Staff place submarines on the website, and they load for everyone. A token is
+# optional: the website uses it to say who may see subs and report them. The
 # website sets where a sub starts, its course and its class. After that vASW
 # runs it, so it can evade and send HF, until staff change it on the website.
 # See docs/website_submarines.md.
 WEBSITE_SUBS_DEFAULT_URL = "https://modvirtual.net/api/map/subs"
 WEBSITE_SUBS_SECONDS = 10.0
+WEBSITE_SUBS_REFUSED_SECONDS = 300.0  # the website wants a token and there is none: ask again after this
 website_subs_results = Queue()
 website_subs_fetch_running = False
 website_subs_last_request = 0.0
 website_subs_backoff_until = 0.0  # set when the website says "too many requests"
-website_subs_rejected_token = ""  # a token the website refused; not retried until it changes
+website_subs_rejected_token = ""  # a token the website refused; asked without one until it changes
 website_subs_rate_hits = 0
 website_subs_connected = False
 website_subs_error = ""
@@ -11507,11 +11509,11 @@ def website_subs_settings():
 
 
 def website_subs_should_run():
-    return website_ship_source_active() and bool(website_subs_settings()["token"])
+    return website_ship_source_active()
 
 
 def website_subs_active():
-    """Submarines come only from the website once the private feed has answered."""
+    """Submarines come only from the website once the feed has answered."""
     return website_subs_connected and website_subs_should_run()
 
 
@@ -11538,9 +11540,10 @@ def _website_subs_fetch(url, token, session):
     global website_subs_clock_offset, website_subs_backoff_until, website_subs_rate_hits, website_subs_rejected_token
     try:
         require_https(url)
-        request = urllib.request.Request(url, headers={
-            "Accept": "application/json", "User-Agent": f"vASW/{APP_VERSION}", "Authorization": f"Bearer {token}"
-        })
+        headers = {"Accept": "application/json", "User-Agent": f"vASW/{APP_VERSION}"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(request, timeout=10, context=https_context()) as response:
             try:
                 offset = email.utils.parsedate_to_datetime(response.headers["Date"]).timestamp() - time.time()
@@ -11560,10 +11563,11 @@ def _website_subs_fetch(url, token, session):
             website_subs_results.put((session, None, f"the website is busy (too many requests), retrying in {int(wait)}s"))
             return
         if exc.code in (401, 403):
-            # Retrying a refused token only trips the website's rate limit, so stop until it is changed.
+            # Retrying a refused token only trips the website's rate limit, so go on without it.
             website_subs_rejected_token = token
-        reasons = {401: "wrong token, check it in Settings (not retrying until it changes)",
-                   403: "this token is not allowed (not retrying until it changes)",
+        no_token = "the website won't send submarines without a token, so there are none in this game"
+        reasons = {401: "wrong token, check it in Settings" if token else no_token,
+                   403: "this token is not allowed" if token else no_token,
                    404: "the website has no submarine page yet"}
         website_subs_results.put((session, None, reasons.get(exc.code, f"the website returned HTTP {exc.code}")))
     except (urllib.error.URLError, TimeoutError, socket.timeout):
@@ -11969,6 +11973,8 @@ def report_website_subs(now):
         return
     website_sub_reports.update(last=now, running=True)
     settings = website_subs_settings()
+    if not settings["token"]:
+        return  # only a token holder may report
     at = datetime.datetime.fromtimestamp(now + website_subs_clock_offset, datetime.timezone.utc)
     body = {
         "sentAt": at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
@@ -11996,6 +12002,8 @@ def update_website_subs():
             if error != website_subs_error:
                 notify(f"Website submarines: {error}", "warn", replaces="Website submarines")
             website_subs_error = error
+            if "without a token" in error:
+                website_subs_last_request = time.time() + WEBSITE_SUBS_REFUSED_SECONDS - WEBSITE_SUBS_SECONDS
             continue
         first_reply = not website_subs_connected or website_subs_error
         website_subs_error = ""
@@ -12010,11 +12018,10 @@ def update_website_subs():
     if website_subs_fetch_running or now - website_subs_last_request < WEBSITE_SUBS_SECONDS or website_host_paused():
         return
     settings = website_subs_settings()
-    if settings["token"] == website_subs_rejected_token:
-        return
+    token = "" if settings["token"] == website_subs_rejected_token else settings["token"]
     website_subs_last_request = now
     website_subs_fetch_running = True
-    Thread(target=_website_subs_fetch, args=(settings["url"], settings["token"], website_subs_session), daemon=True).start()
+    Thread(target=_website_subs_fetch, args=(settings["url"], token, website_subs_session), daemon=True).start()
 
 
 def _website_ships_fetch(url, token):
@@ -18199,10 +18206,10 @@ def token_status_text():
         hf = "ERROR"
     else:
         hf = "OK" if hf_website_settings else "..."
-    if not website_subs_settings()["token"]:
-        subs = "NOT SET"
-    elif not website_ship_source_active():
+    if not website_ship_source_active():
         subs = "OFF"
+    elif "without a token" in website_subs_error:
+        subs = "NEEDS TOKEN"
     elif "token" in website_subs_error:
         subs = "WRONG"
     elif website_subs_error:

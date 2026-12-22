@@ -113,6 +113,6 @@ The contact creation menu has `Whale`, `Dolphin`, and `Krill` under `Biological`
 | Source | Tone | Base Hz | dB | Harmonics | Harmonic drop |
 | --- | --- | ---: | ---: | ---: | ---: |
 | DICASS ping contact | FMCW sweep | current DICASS sweep frequency | current source level | default | default |
-| Type 2069 dipping sonar ping | FMCW sweep | 9300-9500, ends at 10450-10650 | 200 | default | default |
+| Type 2069 / FLASH dipping sonar ping | FMCW sweep | 9300-9500, ends at 10450-10650 | 200 | default | default |
 | Torpedo runner | Torpedo Runner | `650 + speed_kt * 8` | 108 | 2 | 7 |
 | Torpedo explosion | Torpedo Explosion | 120 | 145 | default | default |

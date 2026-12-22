@@ -36,6 +36,7 @@ import vlf_comms
 import sea_route
 import secret_store
 import danger_areas
+import possub
 import web_relay
 import pyaudio
 from queue import Queue
@@ -4874,6 +4875,8 @@ def draw_notifications(surface):
     font = menu_font(14)
     x = canvas_width - MENU_MARGIN - NOTIFY_WIDTH
     y = MENU_HEADER_H + 12
+    if possub_open:  # below its panel, not over the text box
+        y = max(y, possub_panel_bottom + 8)
     for item in reversed(notifications):
         accent, background = NOTIFY_COLOURS.get(item["level"], NOTIFY_COLOURS["info"])
         lines = wrap_notify_text(item["text"], font, NOTIFY_WIDTH - 40)
@@ -14838,6 +14841,7 @@ def write_crash_recovery_snapshot(reason="periodic"):
         "reason": str(reason),
         "xplane": globals().get("xplane", 1),
         "submarines": live_contacts,
+        "possubs": globals().get("possub_areas", []),
         "runtime": {
             "latitude": globals().get("lat"),
             "longitude": globals().get("long"),
@@ -16438,6 +16442,7 @@ def multiplayer_state_packet():
         "search_references": [
             search_reference_to_mp(reference) for reference in search_pattern_saved_references if not reference.get("shared")
         ],
+        "possubs": possubs_for_state(),
         # Only the newest, to keep the network packet small.
         "hf": hf_shared_transmissions(),
         "hf_orders": [[item["id"], item["status"]] for item in hf_order_queue[-30:]],
@@ -16980,6 +16985,7 @@ def apply_multiplayer_state(packet):
         except (TypeError, ValueError):
             continue
 
+    receive_possubs(packet.get("possubs"))
     old_progress = {ref["label"]: ref.get("progress") for ref in search_pattern_saved_references if ref.get("shared")}
     search_pattern_saved_references[:] = [ref for ref in search_pattern_saved_references if not ref.get("shared")]
     for item in packet.get("search_references", []):
@@ -17726,6 +17732,7 @@ def draw_radar_display(surface):
 
     draw_cached_radar_terrain(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
     draw_radar_danger_areas(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
+    draw_radar_possubs(surface, own_lat, own_lon, center, radar_radius, pixels_per_nm, rotation_deg)
 
     for ring in (0.25, 0.5, 0.75, 1.0):
         ring_radius = int(radar_radius * ring)
@@ -19893,11 +19900,28 @@ depth_labels_visible = True
 MAP_OPTIONS = (
     ("DANGER AREAS", "danger_areas_visible"), ("AREA NAMES", "danger_area_names_visible"),
     ("DEPTH LINES", "depth_lines_visible"), ("DEPTH NUMBERS", "depth_labels_visible"),
+    ("POSSUB AREAS", "possub_visible"),
 )
 map_options_open = False
 searches_open = False
 SEARCH_ROW_H = 50
 map_options_hits = []  # (rect, action) rebuilt every frame
+
+# POSSUB: yellow areas where a submarine could be, from pasted coordinates.
+POSSUB_YELLOW = (255, 221, 51)
+POSSUB_ROW_H = 44
+possub_visible = True
+possub_open = False
+possub_panel_bottom = 0
+possub_message = ("", TAC_DIM)
+possub_areas = possub.load(config.get("possubs") if isinstance(config, dict) else None)  # own; saved with the scenario
+possub_shared = []  # the host's, when joined
+possub_revision = 0  # changes when the map must be drawn again
+possub_entry = pygame_gui.elements.UITextEntryBox(
+    relative_rect=pygame.Rect((canvas_width - 500, 130), (476, 110)), initial_text="", manager=manager
+)
+possub_entry.hide()
+register_ui_element(possub_entry, possub_entry.relative_rect)
 
 
 def map_options_shown():
@@ -19919,11 +19943,214 @@ def draw_small_button(surface, rect, label, action, mouse, lit=False):
     map_options_hits.append((rect, action))
 
 
+def possub_shown_areas():
+    return possub_areas + host_possubs() if possub_visible else []
+
+
+def host_possubs():
+    return possub_shared if multiplayer_role == "JOIN" else []
+
+
+def changed_possubs():
+    global possub_revision, multiplayer_last_state_broadcast
+    possub_revision += 1
+    multiplayer_last_state_broadcast = 0.0
+
+
+def possubs_for_state():
+    """The newest areas, as many as leave room for the contacts in a network packet."""
+    sent, points = [], 0
+    for area in reversed(possub_areas):
+        points += len(area["points"]) + 4
+        if points > 400:
+            break
+        sent.append({**area, "points": [[round(value, 5) for value in point] for point in area["points"]]})
+    return sent[::-1]
+
+
+def receive_possubs(items):
+    """The host's areas. A player in a submarine doesn't get to see where it is being looked for."""
+    received = [] if player_is_submarine() else possub.load(items)
+    if received != possub_shared:
+        possub_shared[:] = received
+        changed_possubs()
+
+
+def add_possub(text):
+    """DRAW AREA: turn the text into a yellow area, or say what is wrong with it."""
+    global possub_message, possub_visible
+    try:
+        corners, sorted_out = possub.polygon(possub.parse(text))
+    except possub.BadCoordinates as exc:
+        possub_message = (str(exc), TAC_AMBER)
+        return None
+    if len(possub_areas) >= 50:
+        possub_message = ("50 areas is the most there can be. Delete one first.", TAC_AMBER)
+        return None
+    numbers = [int(area["label"][7:]) for area in possub_areas if re.fullmatch(r"POSSUB \d+", area["label"])]
+    area = {
+        "label": f"POSSUB {max(numbers, default=0) + 1}", "points": corners,
+        "time": datetime.datetime.now(datetime.timezone.utc).strftime("%H%MZ"),
+    }
+    possub_areas.append(area)
+    possub_visible = True
+    text = f"{area['label']} drawn from {len(corners)} points."
+    possub_message = (text + (" The sides crossed, so the points were put in order." if sorted_out else ""), TAC_GREEN)
+    possub_entry.set_text("")
+    changed_possubs()
+    return area
+
+
+def delete_possub(area):
+    possub_areas[:] = [item for item in possub_areas if item is not area]
+    changed_possubs()
+
+
+def show_possub(area):
+    """Centre the map on it, with some sea around it."""
+    global map_centre_x, map_centre_y, display_mode, possub_visible
+    world = np.array([latlong_to_pix(*point) for point in area["points"]])
+    low, high = world.min(axis=0), world.max(axis=0)
+    width, height = map_surf.get_size()
+    map_centre_x, map_centre_y = (float(value) for value in (low + high) / 2)
+    size = np.maximum(high - low, 1e-6)
+    map_layer.zoom = float(max(1.0, min(500.0, 0.5 * width / size[0], 0.5 * height / size[1])))
+    map_group.center((map_centre_x, map_centre_y))
+    possub_visible = True
+    if display_mode != "MAP":
+        display_mode = "MAP"
+        update_nav_control_visibility()
+        sync_display_mode_control_visibility()
+
+
+def paste_possub():
+    global possub_message
+    try:
+        text = pygame.scrap.get_text()
+    except Exception as exc:
+        possub_message = (f"Could not read the clipboard: {exc}"[:70], TAC_AMBER)
+        return
+    possub_entry.set_text(text[:4000])
+    possub_message = ("", TAC_DIM)
+
+
+def toggle_possub_panel():
+    globals().update(possub_open=not possub_open, searches_open=False, map_options_open=False, possub_message=("", TAC_DIM))
+
+
+def possub_button_rect():
+    return map_options_button_rect().move(-2 * (96 + 6), 0)
+
+
+def sync_possub_entry():
+    """The text box is only there while the panel is."""
+    shown = possub_open and map_options_shown()
+    if bool(possub_entry.visible) != shown:
+        if shown:
+            possub_entry.show()
+            manager.set_focus_set({possub_entry})
+        else:
+            possub_entry.unfocus()
+            possub_entry.hide()
+
+
+def draw_possub_panel(surface, mouse):
+    """POSSUB: a box for coordinates, and the areas drawn so far."""
+    global possub_panel_bottom
+    button = possub_button_rect()
+    draw_small_button(surface, button, "POSSUB", toggle_possub_panel, mouse, possub_open)
+    if not possub_open:
+        return
+    small = cached_sys_font(TAC_FONT, 13)
+    rows = [(area, True) for area in possub_areas] + [(area, False) for area in host_possubs()]
+    panel = pygame.Rect(0, button.bottom + 4, 500, 0)
+    panel.right = map_options_button_rect().right
+    fit = max(1, (canvas_height - TAC_STATUS_H - panel.y - 240) // POSSUB_ROW_H)
+    panel.height = 224 + POSSUB_ROW_H * min(len(rows), fit)
+    possub_panel_bottom = panel.bottom
+    entry = pygame.Rect(panel.x + 12, panel.y + 34, panel.width - 24, 110)
+    if possub_entry.relative_rect != entry:
+        possub_entry.set_relative_position(entry.topleft)
+        possub_entry.set_dimensions(entry.size)
+    # The box is already on the screen: paint round it.
+    for part in (
+        (panel.x, panel.y, panel.width, entry.y - panel.y), (panel.x, entry.y, entry.x - panel.x, entry.height),
+        (entry.right, entry.y, panel.right - entry.right, entry.height),
+        (panel.x, entry.bottom, panel.width, panel.bottom - entry.bottom)
+    ):
+        pygame.draw.rect(surface, TAC_PANEL, part)
+    pygame.draw.rect(surface, TAC_LINE, panel, width=1)
+    map_options_hits.append((panel, lambda: None))
+    surface.blit(small.render("COORDINATES, LAT THEN LONG, 3 OR MORE POINTS", True, TAC_DIM), (panel.x + 12, panel.y + 11))
+    y = entry.bottom + 8
+    draw_small_button(surface, pygame.Rect(entry.x, y, 100, 26), "DRAW AREA", lambda: add_possub(possub_entry.get_text()), mouse)
+    draw_small_button(surface, pygame.Rect(entry.x + 106, y, 70, 26), "PASTE", paste_possub, mouse)
+    draw_small_button(surface, pygame.Rect(entry.x + 182, y, 70, 26), "CLEAR", lambda: (possub_entry.set_text(""), globals().update(possub_message=("", TAC_DIM))), mouse)
+    text, colour = possub_message if possub_message[0] else ("54.2, -5.1   54.2N 5.1W   5412N 00506W", TAC_DIM)
+    for index, line in enumerate(hf_wrap(text, small, entry.width)[:2]):
+        surface.blit(small.render(line, True, colour), (entry.x, y + 32 + index * 14))
+    for index, (area, own) in enumerate(rows[:fit]):
+        row = pygame.Rect(panel.x + 4, panel.y + 220 + index * POSSUB_ROW_H, panel.width - 8, POSSUB_ROW_H)
+        pygame.draw.line(surface, TAC_BAR, (row.x + 8, row.y), (row.right - 8, row.y))
+        surface.blit(cached_sys_font(TAC_FONT, 14, True).render(area["label"], True, POSSUB_YELLOW), (row.x + 8, row.y + 5))
+        about = f"{area['time']}   {len(area['points'])} POINTS   {possub.area_nm2(area['points']):,.0f} SQ NM" + ("" if own else "   FROM HOST")
+        surface.blit(small.render(about, True, TAC_DIM), (row.x + 8, row.y + 24))
+        x = row.right - 60
+        if own:
+            draw_small_button(surface, pygame.Rect(x, row.y + 10, 52, 24), "DEL", lambda a=area: delete_possub(a), mouse)
+            x -= 58
+        draw_small_button(surface, pygame.Rect(x, row.y + 10, 52, 24), "SHOW", lambda a=area: show_possub(a), mouse)
+    if len(rows) > fit:
+        more = small.render(f"+{len(rows) - fit} MORE", True, TAC_DIM)
+        surface.blit(more, (panel.right - more.get_width() - 12, y + 6))
+
+
+def draw_possub_label(surface, area, centre):
+    font_used = cached_sys_font(TAC_FONT, 14, True)
+    for index, line in enumerate((area["label"], area["time"])):
+        text = font_used.render(line, True, POSSUB_YELLOW)
+        surface.blit(text, text.get_rect(center=(centre[0], centre[1] - 8 + 16 * index)))
+
+
+def draw_map_possubs(surface, zoom, half, centre):
+    width, height = surface.get_size()
+    for area in possub_shown_areas():
+        world = np.array([latlong_to_pix(*point) for point in area["points"]])
+        corners = [tuple(point) for point in ((world - centre) * zoom + half).tolist()]
+        seen = possub.clip(corners, width, height)
+        if len(seen) < 3:
+            continue
+        fill = pygame.Surface((width, height), pygame.SRCALPHA)
+        pygame.draw.polygon(fill, POSSUB_YELLOW + (60,), seen)
+        surface.blit(fill, (0, 0))
+        for start, end in zip(corners, corners[1:] + corners[:1]):
+            line = surface.get_rect().inflate(8, 8).clipline(start, end)
+            if line:
+                pygame.draw.line(surface, POSSUB_YELLOW, *line, 2)
+        middle = np.mean(corners, axis=0)
+        draw_possub_label(surface, area, (max(50, min(width - 50, middle[0])), max(TAC_BAR_H + 50, min(height - 50, middle[1]))))
+
+
+def draw_radar_possubs(surface, own_lat, own_lon, center, radar_radius, pixels_per_nm, rotation_deg):
+    turn = math.radians(rotation_deg)
+    matrix = np.array(((math.cos(turn), -math.sin(turn)), (-math.sin(turn), -math.cos(turn)))) * pixels_per_nm
+    middle = np.array((center[0], center[1]))
+    for area in possub_shown_areas():
+        ring = np.array([(lon, lat) for lat, lon in area["points"] + area["points"][:1]])
+        points = danger_areas.radar_points(ring, own_lat, own_lon) @ matrix.T
+        starts, ends = danger_areas.clip_to_circle(points, radar_radius)
+        for start, end in zip((starts + middle).tolist(), (ends + middle).tolist()):
+            pygame.draw.line(surface, POSSUB_YELLOW, start, end, 2)
+        label = points[:-1].mean(axis=0)
+        if math.hypot(*label) < radar_radius - 40:
+            draw_possub_label(surface, area, label + middle)
+
+
 def draw_searches(surface, mouse):
     """SEARCHES: each saved search, how far through it you are, and EDIT."""
     button = searches_button_rect()
     draw_small_button(
-        surface, button, "SEARCHES", lambda: globals().update(searches_open=not searches_open, map_options_open=False),
+        surface, button, "SEARCHES", lambda: globals().update(searches_open=not searches_open, map_options_open=False, possub_open=False),
         mouse, searches_open
     )
     if not searches_open:
@@ -19972,10 +20199,11 @@ def toggle_map_option(name):
 
 
 def draw_map_options(surface):
-    global map_options_open, searches_open
+    global map_options_open, searches_open, possub_open
     map_options_hits.clear()
+    sync_possub_entry()
     if not map_options_shown():
-        map_options_open = searches_open = False
+        map_options_open = searches_open = possub_open = False
         return
     mouse = internal_mouse_pos(pygame.mouse.get_pos())
     small = cached_sys_font(TAC_FONT, 13)
@@ -19985,8 +20213,9 @@ def draw_map_options(surface):
     pygame.draw.rect(surface, TAC_BLUE if hovered else TAC_LINE, button, width=1)
     text = small.render("MAP OPT", True, TAC_TEXT)
     surface.blit(text, text.get_rect(center=button.center))
-    map_options_hits.append((button, lambda: globals().update(map_options_open=not map_options_open, searches_open=False)))
+    map_options_hits.append((button, lambda: globals().update(map_options_open=not map_options_open, searches_open=False, possub_open=False)))
     draw_searches(surface, mouse)
+    draw_possub_panel(surface, mouse)
     if not map_options_open:
         return
     panel = pygame.Rect(0, button.bottom + 4, 200, 8 + 28 * len(MAP_OPTIONS))
@@ -20013,20 +20242,22 @@ def map_options_hit(position):
 
 def handle_map_options_event(event):
     """Clicks on MAP OPT and its menu. A click anywhere else closes the menu."""
-    global map_options_open, searches_open
-    if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and (map_options_open or searches_open):
-        map_options_open = searches_open = False
+    global map_options_open, searches_open, possub_open
+    if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and (map_options_open or searches_open or possub_open):
+        map_options_open = searches_open = possub_open = False
         return True
     if event.type != pygame.MOUSEBUTTONDOWN or event.button not in (1, 3):
         return False
     position = internal_mouse_pos(event.pos)
+    if possub_open and possub_entry.visible and possub_entry.rect.collidepoint(position):
+        return False  # the text box handles its own clicks
     for rect, action in reversed(map_options_hits):
         if rect.collidepoint(position):
             if event.button == 1:
                 action()
             return True
-    if map_options_open or searches_open:
-        map_options_open = searches_open = False
+    if map_options_open or searches_open or possub_open:
+        map_options_open = searches_open = possub_open = False
         return True
     return False
 
@@ -20198,7 +20429,7 @@ def draw_map_background(surface):
     """Coast outlines only, placed by the same calculation as every symbol."""
     zoom = float(map_layer.zoom)
     size = surface.get_size()
-    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible)
+    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, possub_visible, possub_revision, multiplayer_role)
     if coast_cache["key"] != key:
         if coast_cache["surface"] is None or coast_cache["surface"].get_size() != size:
             coast_cache["surface"] = pygame.Surface(size).convert()
@@ -20214,6 +20445,7 @@ def draw_map_background(surface):
             pygame.draw.lines(layer, TAC_COAST, False, np.rint((chunks[index] - centre) * zoom + half), 1)
         if danger_areas_visible:
             draw_map_danger_areas(layer, zoom, half, centre)
+        draw_map_possubs(layer, zoom, half, centre)
         coast_cache["key"] = key
     surface.blit(coast_cache["surface"], (0, 0))
 
@@ -21286,7 +21518,7 @@ while running:
                 elif event.key == pygame.K_UP and model_browser_matches:
                     model_browser_selection_index = max(0, model_browser_selection_index - 1)
                     refresh_model_browser_results(reset_selection=False)
-            typing = any(isinstance(element, pygame_gui.elements.UITextEntryLine) for element in (manager.focused_set or ()))
+            typing = any(isinstance(element, (pygame_gui.elements.UITextEntryLine, pygame_gui.elements.UITextEntryBox)) for element in (manager.focused_set or ()))
             if event.key == pygame.K_c and not typing and display_mode not in HF_MODES and not point_over_visible_ui(pygame.mouse.get_pos()):
                 copy_latlon_at_screen_pos(pygame.mouse.get_pos())
 
@@ -21905,7 +22137,8 @@ while running:
                 saved_config = {
                     "description": "vASW config",
                     "xplane": xplane,
-                    "submarines": []
+                    "submarines": [],
+                    "possubs": possub_areas
                 }
                 if isinstance(config, dict) and "aishub" in config:
                     saved_config["aishub"] = config["aishub"]
@@ -22004,6 +22237,8 @@ while running:
                     multiplayer_role = str(runtime.get("multiplayer_role", multiplayer_role))
                     simulator_button.set_text("X-Plane" if xplane == 1 else "MSFS")
 
+                possub_areas[:] = possub.load(config.get("possubs"))
+                changed_possubs()
                 clear_website_subs()
                 contacts.clear()  # clear old contacts
                 parked_local_ships.clear()

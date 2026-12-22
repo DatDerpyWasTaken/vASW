@@ -10364,9 +10364,21 @@ def ensure_contact_base_tones(contact):
 SUB_QUIET_SPEED_KT = 8.0  # up to here the sub makes its normal (base) noise
 
 
+PROPELLER_FADE_KT = 3.0  # below this the propeller dies away, to silence when stopped
+PROPELLER_STOPPED_DB = 80.0
+PROPELLER_TONE_LABELS = ("Shaft Rate", "Blade Rate", "Propeller", "Pump-jet", "Cavitation")
+
+
+def is_acoustic_emitter(contact):
+    """The BUTEC emitter is a fixed sound source, not a boat, so it never goes quiet."""
+    return getattr(contact, "internal_class", "") == "Emitter" or getattr(contact, "cav_speed", None) == 0
+
+
 def sub_speed_noise_db(contact, label):
-    """Extra noise from going faster than quiet speed."""
+    """How speed changes the noise: a stopped propeller is silent, a fast one is louder."""
     speed = max(0.0, float(getattr(contact, "speed", 0.0) or 0.0))
+    if speed < PROPELLER_FADE_KT and label in PROPELLER_TONE_LABELS and not is_acoustic_emitter(contact):
+        return -PROPELLER_STOPPED_DB * (1.0 - speed / PROPELLER_FADE_KT) ** 2
     if speed <= SUB_QUIET_SPEED_KT:
         return 0.0
     if label == REACTOR_TONE_LABEL:
@@ -10384,6 +10396,8 @@ def sub_speed_noise_db(contact, label):
 
 
 def set_contact_acoustic_scale(contact, reduction_db):
+    if multiplayer_role == "JOIN" and getattr(contact, "mp_from_server", False):
+        return  # the host's levels already include its speed and silent running
     ensure_contact_base_tones(contact)
     for tone, base_db in zip(contact.tones, contact.base_tone_dbs):
         if tone.label == REACTOR_TONE_LABEL:
@@ -16051,6 +16065,16 @@ def local_contacts_for_contribution():
     ]
 
 
+def contact_contribution_item(contact):
+    """A contact for the host, with its noise before speed is counted: the host works that out."""
+    item = dict(contact_to_mp(contact), mp_source_id=MULTIPLAYER_ID, mp_source_track=int(getattr(contact, "track_number", 0) or 0))
+    base_dbs = getattr(contact, "base_tone_dbs", None)
+    if base_dbs is not None and len(base_dbs) == len(item["tones"]):
+        for tone, base_db in zip(item["tones"], base_dbs):
+            tone["db"] = round(float(base_db), 2)
+    return item
+
+
 def multiplayer_contact_contribution_packet():
     return {
         "kind": "vASW-action",
@@ -16060,7 +16084,7 @@ def multiplayer_contact_contribution_packet():
         "callsign": MULTIPLAYER_CALLSIGN,
         "timestamp": time.time(),
         "contacts": [
-            dict(contact_to_mp(contact), mp_source_id=MULTIPLAYER_ID, mp_source_track=int(getattr(contact, "track_number", 0) or 0))
+            contact_contribution_item(contact)
             for contact in local_contacts_for_contribution()
         ]
     }

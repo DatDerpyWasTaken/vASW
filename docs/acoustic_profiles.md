@@ -49,6 +49,8 @@ Source levels also get a small random jitter of about +/-2 dB. Flow noise is sti
 
 The reactor tone is on nuclear boats only. It stays at full level when the boat is stopped or running silent, and rises slightly above 8 kt.
 
+Below 3 kt a sub's shaft, propeller, pump-jet and cavitation tones fade, and they are gone when it stops. Its pump, and the reactor on nuclear boats, keep running. The Emitter is a fixed source and never fades.
+
 Subs added with the class Unknown, Illegal or Submerged use the Akula profile.
 
 British classes (Astute, Vanguard, Trafalgar) replace the old generic "American" class; saved contacts using "American" load as Astute. These are game-balance values, not real signatures.

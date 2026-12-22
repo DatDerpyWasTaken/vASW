@@ -11565,7 +11565,7 @@ def _website_subs_fetch(url, token, session):
         if exc.code in (401, 403):
             # Retrying a refused token only trips the website's rate limit, so go on without it.
             website_subs_rejected_token = token
-        no_token = "the website won't send submarines without a token, so there are none in this game"
+        no_token = "the website won't send submarines without a token. Only subs you add yourself are in this game"
         reasons = {401: "wrong token, check it in Settings" if token else no_token,
                    403: "this token is not allowed" if token else no_token,
                    404: "the website has no submarine page yet"}

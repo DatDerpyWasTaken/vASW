@@ -23,6 +23,8 @@ BEARING_ERROR_DEG = 4.0  # either side, for an area
 MAX_RANGE_NM = 300.0
 MIN_CROSSING_DEG = 20.0
 DRIFT_KT = 8.0  # how fast a submarine may leave the area
+COURSE_SIGMA = 2.5  # how far movement must stand out from the error before a direction is given
+FIX_ERROR_SHARE = 0.3  # of the size of an area: its likely error
 WEDGE_NM = 180.0  # how far out the area of a single bearing goes
 GAIN_DB = 25.0  # added by the long array
 DEFAULT_ARRAYS = (
@@ -394,7 +396,29 @@ def wedge(place, bearing):
     return [tuple(place)] + [along(*place, bearing + off, WEDGE_NM) for off in (-BEARING_ERROR_DEG, 0.0, BEARING_ERROR_DEG)]
 
 
+def course_made(places):
+    """Which way a contact is going, from where it was measured: [(seconds, (lat, lon), error in NM)], oldest first.
+    None unless the movement stands well clear of the error."""
+    for count in range(2, len(places) + 1):  # the latest ones first, so a turn shows
+        recent = places[-count:]
+        lat0, lon0 = recent[-1][1]
+        weights = np.array([1.0 / max(0.1, error) ** 2 for _, _, error in recent])
+        hours = np.array([(when - recent[-1][0]) / 3600.0 for when, _, _ in recent])
+        moved = np.array([
+            (((lon - lon0 + 180.0) % 360.0 - 180.0) * 60.0 * math.cos(math.radians(lat0)), (lat - lat0) * 60.0) for _, (lat, lon), _ in recent
+        ])
+        hours = hours - np.average(hours, weights=weights)
+        spread = float(np.sum(weights * hours ** 2))
+        if spread <= 0.0:
+            continue
+        east, north = (weights * hours) @ moved / spread
+        if math.hypot(east, north) >= COURSE_SIGMA / math.sqrt(spread):
+            return math.degrees(math.atan2(east, north)) % 360.0
+    return None
+
+
 # --- Plaindress messages ---
+COMPASS = ("NORTH", "NORTHEAST", "EAST", "SOUTHEAST", "SOUTH", "SOUTHWEST", "WEST", "NORTHWEST")
 
 def _position(lat, lon):
     def part(value, digits, letters):
@@ -404,7 +428,7 @@ def _position(lat, lon):
 
 
 def write_message(contacts, serial, heard_at, now):
-    """contacts: {"label", "like", "arrays", "bearing" or None, "points"}. Times are UTC."""
+    """contacts: {"label", "like", "arrays", "bearing" or None, "points", "course" or None}. Times are UTC."""
     time_heard = heard_at.strftime("%H%MZ")
     lines = []
     for number, contact in enumerate(contacts, 1):
@@ -416,7 +440,9 @@ def write_message(contacts, serial, heard_at, now):
         ]
         places = [_position(*point) for point in contact["points"]]
         lines.append(" ".join(places))
-    lines.append(f"ALLOW {DRIFT_KT:.0f} NM FOR EACH HOUR SINCE {time_heard}.")
+        course = contact.get("course")
+        if course is not None:  # left out until its direction has been measured
+            lines.append(f"MOVE {DRIFT_KT:.0f}NM {COMPASS[round(course / 45.0) % 8]} PER HOUR AFTER {time_heard}.")
     return hf_comms.clean_text(hf_comms.plaindress("SKA", serial, "P", "RNAIRC", "RNIUSS", "IUSS", "ALL AIRCRAFT", lines, now).upper())
 
 

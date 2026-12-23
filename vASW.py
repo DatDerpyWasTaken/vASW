@@ -20962,6 +20962,7 @@ IUSS_FREQUENCY_KHZ = 7520.0
 IUSS_MESSAGE_SECONDS = 60.0
 IUSS_MAX_AREAS, IUSS_MAX_BEARINGS = 3, 2  # in one message
 IUSS_MAX_CONTACTS = 5
+IUSS_PLACES_KEPT = 13  # two hours of reports
 IUSS_ROWS = 400
 IUSS_SAME_AREA_NM = 15.0
 # SURTASS: any Surface-Ship of class Surveillance tows an array. DSS: laid from the IUSS page.
@@ -21232,7 +21233,7 @@ def run_iuss_look(array, sources):
         print(f"[IUSS] {array['name']} failed: {exc}")
 
 
-def iuss_number(like, now, same, **found):
+def iuss_number(like, now, same, error=None, **found):
     """The label for a contact: the one it had if it was reported before."""
     global iuss_last_number
     contact = next((item for item in iuss_contacts if item["like"] == like and item["time"] != now and same(item)), None)
@@ -21242,7 +21243,15 @@ def iuss_number(like, now, same, **found):
         contact = {"label": f"IUSS {iuss_last_number}", "like": like}
         iuss_contacts.append(contact)
     contact.update(found, time=now)
+    if "middle" in found:
+        contact["places"] = (contact.get("places", []) + [(now, found["middle"], error)])[-IUSS_PLACES_KEPT:]
     return contact["label"]
+
+
+def iuss_course(label):
+    """Which way a reported contact is moving, measured from its reports, or None."""
+    contact = next((item for item in iuss_contacts if item["label"] == label), None)
+    return iuss.course_made(contact.get("places", [])) if contact else None
 
 
 def make_iuss_report(now):
@@ -21266,19 +21275,20 @@ def make_iuss_report(now):
     for fix in fixes[:IUSS_MAX_AREAS]:
         label = iuss_number(
             fix["like"], now, lambda item: "middle" in item and iuss.distance_nm(item["middle"], fix["middle"]) <= IUSS_SAME_AREA_NM + fix["spread"],
-            middle=fix["middle"]
+            error=iuss.FIX_ERROR_SHARE * fix["spread"], middle=fix["middle"]
         )
         found.append({
             "label": label, "like": fix["like"], "arrays": [arrays[i]["name"] for i in fix["from"]],
-            "bearing": None, "points": fix["corners"],
+            "bearing": None, "points": fix["corners"], "course": iuss_course(label),
         })
     for array, echo, middle in echoes:
         label = iuss_number(
-            echo["like"], now, lambda item: "middle" in item and iuss.distance_nm(item["middle"], middle) <= IUSS_SAME_AREA_NM, middle=middle
+            echo["like"], now, lambda item: "middle" in item and iuss.distance_nm(item["middle"], middle) <= IUSS_SAME_AREA_NM,
+            error=0.4 + echo["range"] * math.radians(iuss.WANDER_DEG), middle=middle
         )
         found.append({
             "label": label, "like": echo["like"], "arrays": [f"{array['name']} ACTIVE"],
-            "bearing": echo["bearing"], "points": iuss.echo_area(array["place"], echo["range"], echo["bearing"]),
+            "bearing": echo["bearing"], "points": iuss.echo_area(array["place"], echo["range"], echo["bearing"]), "course": iuss_course(label),
         })
         alone = [(i, track) for i, track in alone if not (arrays[i] is array and abs(iuss.turn_between(track["bearing"], echo["bearing"])) <= 5.0)]
     for index, track in sorted(alone, key=lambda item: -item[1]["level"])[:IUSS_MAX_BEARINGS]:

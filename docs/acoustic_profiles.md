@@ -127,7 +127,8 @@ Eight fixed arrays listen between 30 and 1000 Hz. Each one builds the sound at 4
 - The decrypted message follows ACP 127(G), Tape Relay Procedures. Station and routing names are made up.
 - Two arrays agree: the message gives an area, 4 degrees either side of both bearings.
 - One array hears it: the message gives the bearing and a long thin area along it.
-- Press PLOT in HF DECRYPT to draw the area on the map. A newer area for the same contact replaces the old one. The area doesn't grow by itself: allow 8 NM for each hour since it was heard.
+- Press PLOT in HF DECRYPT to draw the area on the map. A newer area for the same contact replaces the old one. The area doesn't grow by itself: move it 8 NM for each hour after it was heard.
+- The MOVE line, with a direction, comes only once the contact has clearly moved between reports. That can take from 10 minutes to 2 hours. The 8 NM is a set figure, not the contact's speed.
 - Two lines that fit a submarine and not one ship are needed, so merchant traffic sometimes gives false reports.
 
 Set your own arrays (up to 8) in `config.json`:

@@ -294,7 +294,7 @@ def write_message(contacts, serial, heard_at, now):
     lines = []
     for number, contact in enumerate(contacts, 1):
         lines += [
-            f"{number}. POSSUB {contact['label']}. SOUNDS LIKE {contact['like']}.",
+            f"{number}. POSSUB {contact['label']}. ACOUSTIC SIGNATURE {contact['like']}.",
             f"HEARD AT {time_heard} BY {' AND '.join(contact['arrays'])}." +
             (f" BEARING {round(contact['bearing']) % 360:03d}." if contact["bearing"] is not None else ""),
             f"AREA OF {len(contact['points'])} POINTS:",

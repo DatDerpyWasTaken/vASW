@@ -3,6 +3,11 @@ import os
 import sys
 import html
 
+if "--ir-camera" in sys.argv[1:]:  # vASW starts itself again to show the camera's window
+    import ir_camera
+    ir_camera.main(int(sys.argv[sys.argv.index("--ir-camera") + 1]))
+    sys.exit()
+
 DEDICATED_HOST_MODE = any(arg.lower() in ("--dedicated-host", "--host-server", "--server") for arg in sys.argv[1:])
 if DEDICATED_HOST_MODE:
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -40,6 +45,10 @@ import types
 import iuss
 import possub
 import shipping_noise
+import sea_radar
+import coast
+import ship_models
+import wind_farms
 import web_relay
 import pyaudio
 from queue import Queue
@@ -442,6 +451,38 @@ def scan_installed_sim_objects():
         print(f"Could not read the MSFS Community folder: {exc}")
     finally:
         installed_sim_objects_scanning = False
+
+
+def msfs_model_packages():
+    """Every folder that may hold a ship's model: beside vASW, and in the simulator."""
+    found = []
+
+    def add(path):
+        path = os.path.realpath(path)
+        if os.path.isdir(path) and path not in found:
+            found.append(path)
+
+    for library in (MODEL_LIBRARY_MILTECH, MODEL_LIBRARY_GAIST, MODEL_LIBRARY_SEAFRONT):
+        for path in resolve_model_library_dirs(MODEL_LIBRARY_DIRS.get(library, []), library):
+            add(path)
+    for community in msfs_community_dirs():
+        # MSFS keeps its own boats beside the Community folder, under Official.
+        shops = [community]
+        for official in ("Official", "Official2020", "Official2024"):
+            for shop in ("OneStore", "Steam"):
+                shops.append(os.path.join(os.path.dirname(community), official, shop))
+        for shop in shops:
+            try:
+                packages = sorted(os.listdir(shop))
+            except OSError:
+                continue
+            for package in packages:
+                for kind in ("Boats", "Landmarks"):
+                    add(os.path.join(shop, package, "SimObjects", kind))
+    for root in model_library_search_roots():
+        add(os.path.join(root, "usv_model", "vasw-usv-drone-boat", "SimObjects", "Boats"))
+        add(os.path.join(root, "MSFS Community", "vasw-usv-drone-boat", "SimObjects", "Boats"))
+    return found
 
 
 def start_sim_object_scan():
@@ -3815,7 +3856,7 @@ def sync_stateful_button_styles():
 def sync_display_mode_control_visibility():
     if "in_menu" in globals() and in_menu:
         return
-    radar_controls_visible = display_mode == "RADAR"
+    radar_controls_visible = display_mode in ("RADAR", "SEA RADAR")
     for element in (radar_orientation_button, radar_range_button):
         if radar_controls_visible:
             element.show()
@@ -18271,7 +18312,7 @@ HF_DEFAULT_URL = "https://modvirtual.net/api/map/hf"
 HF_FETCH_SECONDS = 15.0
 HF_DEPTH_RATE_MPS = 2.0
 HF_RETRY_SECONDS = 120.0
-HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER", "IUSS")
+HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER", "IUSS", "SEA RADAR")
 hf_results = Queue()
 hf_fetch_running = False
 hf_last_fetch = 0.0
@@ -20295,6 +20336,9 @@ def draw_map_options(surface):
     map_options_hits.append((button, lambda: globals().update(map_options_open=not map_options_open, searches_open=False, possub_open=False)))
     draw_searches(surface, mouse)
     draw_possub_panel(surface, mouse)
+    button = map_options_button_rect()
+    draw_small_button(surface, button.move(-3 * 102, 0), "SEA RADAR", open_sea_radar, mouse)
+    draw_small_button(surface, button.move(-4 * 102, 0), "IR CAMERA", start_ir_camera, mouse, ir_process is not None)
     if not map_options_open:
         return
     panel = pygame.Rect(0, button.bottom + 4, 200, 8 + 28 * len(MAP_OPTIONS))
@@ -21156,6 +21200,606 @@ def draw_iuss_page(surface):
         surface.blit(label, (min(tick - label.get_width() / 2, plot.right - label.get_width()), plot.bottom + 5))
 
     draw_iuss_messages(surface, plot.bottom + 34)
+
+
+# ---------------------------------------------------------------------------
+# Sea radar and IR camera
+# ---------------------------------------------------------------------------
+# The radar picture is worked out in sea_radar.py from the ships' own models, and
+# the camera is a program of its own (ir_camera.py) with a window outside the sim.
+SEA_WEATHER_SIMVARS = (
+    "AMBIENT_WIND_VELOCITY", "AMBIENT_WIND_DIRECTION", "AMBIENT_TEMPERATURE", "AMBIENT_VISIBILITY", "AMBIENT_PRECIP_STATE", "ZULU_TIME",
+)
+XPLANE_WEATHER_DREFS = (
+    ("wave_m", "sim/weather/region/wave_amplitude"), ("wave_from", "sim/weather/region/wave_dir"),
+    ("wind_ms", "sim/weather/aircraft/wind_now_speed_msc"), ("wind_from", "sim/weather/aircraft/wind_now_direction_degt"),
+    ("air_c", "sim/weather/aircraft/temperature_ambient_deg_c"), ("vis_m", "sim/weather/aircraft/visibility_reported_sm"),
+    ("rain", "sim/weather/aircraft/precipitation_on_aircraft_ratio"), ("zulu", "sim/time/zulu_time_sec"),
+)
+SEA_STATE_CHOICES = (None, 0, 1, 2, 3, 4, 5, 6)  # None: from the simulator's weather
+SEA_RADAR_FPS = 15
+SEA_RADAR_SPOT_CELLS = (0.5, 1.0, 2.0, 4.0)
+IR_SEND_SECONDS = 0.1
+sea_weather = {}  # raw values from the simulator
+sea_weather_next, sea_weather_index = 0.0, 0
+sea_state_choice = None
+sea_radar_gain = 0.0
+sea_radar_filter = True
+sea_radar_library = ship_models.Library(msfs_model_packages)
+sea_radar_models = {}  # (track, wanted model) -> title, so a ship keeps one model
+sea_radar_turbines = {}
+sea_radar_job = None  # the scan being worked out
+sea_radar_scan = None  # {"power", "range", "place", "bright"}
+sea_radar_shown = np.zeros((sea_radar.AZIMUTHS, sea_radar.RANGES), np.uint8)
+sea_radar_shown_range = None
+sea_radar_sweep = 0.0
+sea_radar_ticked = 0.0
+sea_radar_map_cache = {"key": None}
+sea_radar_disc = {"key": None, "surface": None, "at": 0.0}
+sea_radar_spot = None  # {"lat", "lon", "cell", "power", "size", "job", "next"}
+sea_radar_layout = {}
+ir_process = None
+ir_socket = None
+ir_address = None
+ir_look = None
+ir_next_send = 0.0
+ir_heard = 0.0
+ir_slew = [0, 0.0, 0.0]
+ir_ready = False
+SEA_RADAR_PALETTE = [(int(8 + 247 * v ** 1.6), int(16 + 214 * v ** 0.85), int(20 + 90 * v ** 2.2)) for v in (i / 255 for i in range(256))]
+
+
+def update_xplane_weather(now):
+    """Ask X-Plane for its waves and weather, and read what it sends."""
+    sock = sea_weather.get("socket")
+    if sock is None:
+        sock = sea_weather["socket"] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+    if now - sea_weather.get("heard", 0) > 5 and now - sea_weather.get("asked", 0) > 5:
+        sea_weather["asked"] = now
+        for index, (_, name) in enumerate(XPLANE_WEATHER_DREFS):
+            try:
+                sock.sendto(b"RREF\0" + struct.pack("<ii400s", 1, index, name.encode()), (XPLANE_UDP_HOST, XPLANE_UDP_PORT))
+            except OSError:
+                return
+    while True:
+        try:
+            data, _ = sock.recvfrom(4096)
+        except OSError:  # nothing there, or X-Plane is closed
+            return
+        if data[:4] != b"RREF":
+            continue
+        sea_weather["heard"] = now
+        for start in range(5, len(data) - 7, 8):
+            index, value = struct.unpack_from("<if", data, start)
+            if 0 <= index < len(XPLANE_WEATHER_DREFS) and math.isfinite(value):
+                sea_weather[XPLANE_WEATHER_DREFS[index][0]] = value
+
+
+def update_sea_weather():
+    """One value at a time, so a slow answer never holds up the frame for long."""
+    global sea_weather_next, sea_weather_index
+    now = time.time()
+    if in_menu or now < sea_weather_next or not (display_mode == "SEA RADAR" or ir_process is not None):
+        return
+    sea_weather_next = now + 0.4
+    if xplane == 1:
+        update_xplane_weather(now)
+        return
+    if globals().get("aq") is None:
+        return
+    name = SEA_WEATHER_SIMVARS[sea_weather_index % len(SEA_WEATHER_SIMVARS)]
+    sea_weather_index += 1
+    try:
+        value = aq.get(name)
+    except Exception:
+        return
+    if value is None or not math.isfinite(float(value)):
+        return
+    key, scale = {
+        "AMBIENT_WIND_VELOCITY": ("wind_ms", 0.514444), "AMBIENT_WIND_DIRECTION": ("wind_from", 1), "AMBIENT_TEMPERATURE": ("air_c", 1),
+        "AMBIENT_VISIBILITY": ("vis_m", 1), "AMBIENT_PRECIP_STATE": ("rain", 1), "ZULU_TIME": ("zulu", 1),
+    }[name]
+    value = float(value) * scale
+    if key == "rain":
+        value = 0.6 if int(value) & 12 else 0.0  # 4 is rain, 8 is snow
+    sea_weather[key] = value
+    if key == "zulu":
+        sea_weather["zulu_at"] = now
+
+
+def sea_conditions():
+    """Wind, waves, air and time for the radar and the camera."""
+    now = time.time()
+    height_ft = current_aircraft_deck_altitude_ft() or 0.0
+    wind = float(sea_weather.get("wind_ms", 6.0))
+    if height_ft > 3000:
+        wind *= max(0.5, 1 - (height_ft - 3000) / 40000)  # the wind up here is stronger than at the sea
+    wind_from = float(sea_weather.get("wind_from", 250.0))
+    if xplane == 1 and sea_weather.get("wave_m", 0) > 0:
+        wind = sea_radar.wind_for_height(sea_weather["wave_m"] * 2)
+        wind_from = float(sea_weather.get("wave_from", wind_from))
+    known = "wind_ms" in sea_weather or "wave_m" in sea_weather
+    if sea_state_choice is not None:
+        wind = sea_radar.wind_for_height(float(np.interp(sea_state_choice, range(len(sea_radar.SEA_HEIGHTS)), sea_radar.SEA_HEIGHTS)))
+    surface = 11.0
+    if lat is not None and long is not None:
+        key = (round(float(lat), 1), round(float(long), 1))
+        if sea_weather.get("sea_for") != key:
+            sea_weather.update(sea_for=key, sea_c=float(XBT(*key, 100, label="SEA").temp_surface))
+        surface = sea_weather["sea_c"]
+    air = sea_weather["air_c"] + height_ft / 1000 * 1.98 if "air_c" in sea_weather else surface + 1.0
+    utc = now
+    if "zulu" in sea_weather:
+        utc = now // 86400 * 86400 + (sea_weather["zulu"] + (now - sea_weather.get("zulu_at", now))) % 86400
+    vis = float(sea_weather.get("vis_m", 30000.0))
+    if xplane == 1 and "vis_m" in sea_weather:
+        vis *= 1609.344
+    return {
+        "wind_ms": max(0.0, min(30.0, wind)), "wind_from": wind_from % 360, "air_c": max(-30.0, min(45.0, air)), "sea_c": surface,
+        "rain": max(0.0, min(1.0, float(sea_weather.get("rain", 0.0)))), "vis_m": max(300.0, vis), "utc": utc, "known": known or sea_state_choice is not None,
+    }
+
+
+def sensor_height_m():
+    if player_is_submarine():
+        return 5.0
+    if player_is_ship_or_sub():
+        return 25.0
+    return max(4.0, float(current_aircraft_deck_altitude_ft() or 0.0) * 0.3048)
+
+
+def sensors_usable():
+    return lat is not None and long is not None and not (player_is_submarine() and ownship_current_depth > 3.0)
+
+
+def radar_model_title(contact):
+    """The model the simulator shows for a ship."""
+    track = getattr(contact, "track_number", 0)
+    injected = ship_injections.get(track)
+    if injected and injected.get("model_title"):
+        return injected["model_title"]
+    key = (track, ship_model_pick(contact), getattr(contact, "gaist_model_title", ""), getattr(contact, "internal_class", ""))
+    if key not in sea_radar_models:
+        if len(sea_radar_models) > 3000:
+            sea_radar_models.clear()
+        sea_radar_models[key] = gaist_model_title_for_contact(contact) or ""
+    return sea_radar_models[key]
+
+
+def radar_ship_kind(contact, title):
+    """Which built-in shape to use if the model itself cannot be read."""
+    kind = str(getattr(contact, "internal_class", "") or "")
+    if kind in ("Civilian", "Unknown", ""):
+        profile = str(getattr(contact, "acoustic_profile", "") or "")
+        return profile if profile in ("Fishing", "Yacht", "Tug", "Ferry", "Tanker", "Cargo") else kind
+    return kind
+
+
+def ships_above_water():
+    """(contact, model title, kind) for all that stands out of the sea, a sub's masts included."""
+    own = selected_ownship_control_contact()
+    periscope = None
+    out = []
+    for contact in contacts:
+        if contact is own or not hasattr(contact, "contact_lat") or is_dicass_ping_contact(contact):
+            continue
+        if getattr(contact, "internal_type", "") == "Surface-Ship":
+            title = radar_model_title(contact)
+            out.append((contact, title, radar_ship_kind(contact, title)))
+        elif contact_is_submarine(contact):
+            depth = float(getattr(contact, "depth", 0) or 0)
+            if getattr(contact, "surfaced", False):
+                out.append((contact, radar_model_title(contact), "submarine"))
+            elif depth <= 45.0:
+                periscope = periscope or hf_settings()
+                if depth <= hf_comms.settings_for_sub(periscope, contact.name)["periscopeDepthM"] + 2.0:
+                    out.append((contact, "", "mast"))
+    return out
+
+
+def metres_from_own(place_lat, place_lon, own):
+    return (place_lon - own[1]) * 111195.0 * math.cos(math.radians(own[0])), (place_lat - own[0]) * 111195.0
+
+
+def radar_things(own, range_m):
+    """Ships as (east, north, heading, title, kind); the models are loaded in the radar's own thread."""
+    out = []
+    for contact, title, kind in ships_above_water():
+        east, north = metres_from_own(float(contact.contact_lat), float(contact.contact_long), own)
+        if math.hypot(east, north) < range_m + 500:
+            out.append((east, north, float(getattr(contact, "bearing", 0) or 0), title, kind))
+    return out
+
+
+def with_meshes(rows, own, range_m, wind_from, rng):
+    things = [{"east": e, "north": n, "heading": h, "mesh": sea_radar_library.get(title, kind)} for e, n, h, title, kind in rows]
+    return things + sea_radar.turbine_things(wind_farms.near(*own, range_m), wind_from, rng, sea_radar_turbines)
+
+
+def radar_land(own, range_m, size=900):
+    """A function telling which places, in metres from own, are land. None if it is all sea."""
+    mask = coast.mask(*own, range_m, size)
+    if mask is None:
+        return None
+    scale = size / (2 * range_m)
+
+    def land(east, north):
+        i, j = ((v * scale + size / 2).astype(int).clip(0, size - 1) for v in (east, north))
+        return mask[j, i]
+    return land
+
+
+def run_sea_radar_scan(job):
+    try:
+        own, reach, sea = job["place"], job["range"], job["sea"]
+        rng = np.random.default_rng()
+        things = with_meshes(job["ships"], own, reach, sea["wind_from"], rng)
+        origin = (own[1] * 111195.0 * math.cos(math.radians(own[0])), own[0] * 111195.0)
+        job["power"] = sea_radar.scan(
+            things, job["height"], reach, sea["wind_ms"], sea["wind_from"], sea["utc"] % 3600, radar_land(own, reach), sea["rain"], origin, rng)
+    except Exception:
+        job["error"] = traceback.format_exc()
+    job["done"] = True
+
+
+def run_sea_radar_spot(job):
+    try:
+        own, sea = job["place"], job["sea"]
+        rng = np.random.default_rng()
+        east, north = metres_from_own(job["lat"], job["lon"], own)
+        things = with_meshes(job["ships"], own, math.hypot(east, north) + 3000, sea["wind_from"], rng)
+        job["power"] = sea_radar.spot(things, east, north, job["height"], job["cell"], sea["wind_ms"], sea["wind_from"], sea["utc"] % 3600, rng)
+        if job["power"] is not None:
+            job["size"] = sea_radar.measure(job["power"], job["cell"])
+    except Exception:
+        job["error"] = traceback.format_exc()
+    job["done"] = True
+
+
+def sea_radar_range_m():
+    return radar_range_options[radar_range_index] * 1852.0
+
+
+def update_sea_radar():
+    """Main loop: turn the antenna, start the next scan and paint what has come round."""
+    global sea_radar_job, sea_radar_scan, sea_radar_sweep, sea_radar_ticked, sea_radar_shown_range
+    now = time.time()
+    passed, sea_radar_ticked = min(0.25, now - sea_radar_ticked), now
+    if in_menu or display_mode != "SEA RADAR" or not sensors_usable():
+        return
+    reach = sea_radar_range_m()
+    if sea_radar_job and sea_radar_job.get("done"):
+        if "error" in sea_radar_job:
+            print(sea_radar_job["error"])
+            notify("The sea radar failed. See the console.", "error", "The sea radar failed")
+        elif sea_radar_job["range"] == reach:
+            sea_radar_scan = sea_radar_job
+        sea_radar_job = None
+    turn = 360.0 * passed / (1.2 if reach <= 10000 else 3.0)
+    before, sea_radar_sweep = sea_radar_sweep, (sea_radar_sweep + turn) % 360
+    fresh = sea_radar_scan is None or sea_radar_scan["range"] != reach
+    if sea_radar_job is None and (fresh or (before < 300 <= before + turn)):
+        own = (float(lat), float(long))
+        sea_radar_job = {"place": own, "range": reach, "height": sensor_height_m(), "sea": sea_conditions(), "ships": radar_things(own, reach)}
+        Thread(target=run_sea_radar_scan, args=(sea_radar_job,), daemon=True).start()
+    if sea_radar_shown_range != reach:
+        sea_radar_shown[:] = 0
+        sea_radar_shown_range = reach
+        sea_radar_disc["key"] = None
+    if sea_radar_scan is not None and sea_radar_scan["range"] == reach:
+        look = (sea_radar_gain, sea_radar_filter)
+        if sea_radar_scan.get("look") != look:
+            sea_radar_scan["bright"] = (sea_radar.to_brightness(sea_radar_scan["power"], *look) * 255).astype(np.uint8)
+            if "look" in sea_radar_scan:
+                sea_radar_shown[:] = sea_radar_scan["bright"]  # show a change of gain at once
+            sea_radar_scan["look"] = look
+        first, count = int(before / 360 * sea_radar.AZIMUTHS), int(turn / 360 * sea_radar.AZIMUTHS) + 2
+        rows = np.arange(first, first + count) % sea_radar.AZIMUTHS
+        sea_radar_shown[rows] = sea_radar_scan["bright"][rows]
+    update_sea_radar_spot(now)
+
+
+def update_sea_radar_spot(now):
+    spot = sea_radar_spot
+    if spot is None:
+        return
+    job = spot["job"]
+    if job and job.get("done"):
+        spot["job"] = None
+        spot["next"] = now + 1.0
+        if "error" in job:
+            print(job["error"])
+        elif job["cell"] == spot["cell"]:
+            spot.update(power=job["power"], size=job.get("size"), bearing=job["bearing"], picture=None, below=job["power"] is None)
+            if spot["size"]:  # keep on the ship as it moves, going by its own echo
+                across, beyond = spot["size"][2:]
+                b = math.radians(job["bearing"])
+                if math.hypot(across, beyond) < sea_radar.SPOT_SIZE * spot["cell"] * 0.35:
+                    spot["lat"] += 0.7 * (-across * math.sin(b) + beyond * math.cos(b)) / 111195.0
+                    spot["lon"] += 0.7 * (across * math.cos(b) + beyond * math.sin(b)) / (111195.0 * math.cos(math.radians(spot["lat"])))
+    if spot["job"] is None and now >= spot["next"]:
+        own = (float(lat), float(long))
+        east, north = metres_from_own(spot["lat"], spot["lon"], own)
+        spot["job"] = {
+            "place": own, "lat": spot["lat"], "lon": spot["lon"], "cell": spot["cell"], "height": sensor_height_m(), "sea": sea_conditions(),
+            "ships": [row for row in radar_things(own, 2e5) if math.hypot(row[0] - east, row[1] - north) < 4000], "bearing": math.degrees(math.atan2(east, north)),
+        }
+        Thread(target=run_sea_radar_spot, args=(spot["job"],), daemon=True).start()
+
+
+def open_sea_radar():
+    if multiplayer_role != "SERVER":
+        open_hf_tab("SEA RADAR")
+
+
+def set_sea_radar_spot(place):
+    global sea_radar_spot
+    cell = sea_radar_spot["cell"] if sea_radar_spot else 1.0
+    sea_radar_spot = {"lat": place[0], "lon": place[1], "cell": cell, "power": None, "size": None, "job": None, "next": 0.0, "bearing": 0.0, "picture": None, "below": False}
+
+
+def close_sea_radar_spot():
+    global sea_radar_spot
+    sea_radar_spot = None
+
+
+def step_sea_radar_spot(way):
+    index = SEA_RADAR_SPOT_CELLS.index(sea_radar_spot["cell"]) + way
+    sea_radar_spot.update(cell=SEA_RADAR_SPOT_CELLS[max(0, min(len(SEA_RADAR_SPOT_CELLS) - 1, index))], next=0.0)
+
+
+def step_sea_state():
+    global sea_state_choice
+    sea_state_choice = SEA_STATE_CHOICES[(SEA_STATE_CHOICES.index(sea_state_choice) + 1) % len(SEA_STATE_CHOICES)]
+
+
+def sea_radar_point(position):
+    """The place under a spot on the page, or None outside the radar picture."""
+    centre, radius = sea_radar_layout.get("centre"), sea_radar_layout.get("radius")
+    if centre is None or lat is None:
+        return None
+    x, y = position[0] - centre[0], position[1] - centre[1]
+    if math.hypot(x, y) > radius:
+        return None
+    bearing = math.degrees(math.atan2(x, -y)) + sea_radar_layout["up"]
+    return destination_from_bearing(float(lat), float(long), bearing % 360, math.hypot(x, y) / radius * sea_radar_range_m() / 1852)
+
+
+def click_sea_radar():
+    place = sea_radar_point(internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0))
+    if place:
+        set_sea_radar_spot(place)
+
+
+def draw_sea_radar_disc(surface, centre, radius, up):
+    """The round picture, from the bearing and range of each point."""
+    key = (radius, round(up))
+    cache = sea_radar_map_cache
+    if cache["key"] != key:
+        y, x = np.mgrid[0:2 * radius, 0:2 * radius] - radius + 0.5
+        away = np.hypot(x, y) / radius * sea_radar.RANGES
+        az = ((np.degrees(np.arctan2(x, -y)) + up) % 360 / 360 * sea_radar.AZIMUTHS).astype(np.int32) % sea_radar.AZIMUTHS
+        inside = away < sea_radar.RANGES
+        cache.update(key=key, inside=inside.T, index=(az * sea_radar.RANGES + np.minimum(away.astype(np.int32), sea_radar.RANGES - 1)).T)
+        sea_radar_disc["key"] = None
+    now = time.time()
+    if sea_radar_disc["key"] != key or now - sea_radar_disc["at"] > 1 / SEA_RADAR_FPS:
+        if sea_radar_disc["surface"] is None or sea_radar_disc["surface"].get_width() != 2 * radius:
+            picture = sea_radar_disc["surface"] = pygame.Surface((2 * radius, 2 * radius), 0, 8)
+            picture.set_palette([(1, 1, 1) if i == 0 else colour for i, colour in enumerate(SEA_RADAR_PALETTE)])
+            picture.set_colorkey((1, 1, 1))
+        found = np.maximum(sea_radar_shown.ravel()[cache["index"]], 1)
+        found[~cache["inside"]] = 0
+        pygame.surfarray.blit_array(sea_radar_disc["surface"], found)
+        sea_radar_disc.update(key=key, at=now)
+    surface.blit(sea_radar_disc["surface"], (centre[0] - radius, centre[1] - radius))
+
+
+def draw_sea_radar_page(surface):
+    hf_buttons.clear()
+    surface.fill(TAC_BG)
+    width, height = surface.get_size()
+    small, mono = cached_sys_font(TAC_FONT, 13), cached_sys_font(TAC_FONT, 15)
+    if not sensors_usable():
+        text = "NOT AVAILABLE UNDER WATER." if player_is_submarine() else "NO POSITION FROM THE SIMULATOR."
+        surface.blit(mono.render(text, True, TAC_AMBER), (24, 60))
+        return
+    sea = sea_conditions()
+    state = round(sea_radar.sea_state(sea_radar.wave_height(sea["wind_ms"])))
+    x = 12
+    for label, wide, action, lit in (
+        ("GAIN -", 60, lambda: globals().update(sea_radar_gain=max(-20.0, sea_radar_gain - 2)), False),
+        ("GAIN +", 60, lambda: globals().update(sea_radar_gain=min(20.0, sea_radar_gain + 2)), False),
+        ("SEA FILTER", 88, lambda: globals().update(sea_radar_filter=not sea_radar_filter), sea_radar_filter),
+        (f"SEA STATE {state} {'AUTO' if sea_state_choice is None else 'SET'}", 140, step_sea_state, sea_state_choice is not None),
+        ("IR CAMERA", 84, start_ir_camera, ir_process is not None),
+    ):
+        rect = pygame.Rect(x, TAC_BAR_H + 8, wide, 26)
+        hf_draw_button(surface, rect, label, action)
+        if lit:
+            pygame.draw.rect(surface, TAC_GREEN, rect, 1)
+        x = rect.right + 6
+    about = f"GAIN {sea_radar_gain:+.0f}   WIND {sea['wind_from']:03.0f}/{sea['wind_ms'] * 1.94384:.0f} KT" + ("" if sea["known"] else " (GUESS)")
+    surface.blit(small.render(about, True, TAC_DIM), (x + 8, TAC_BAR_H + 14))
+
+    top, bottom = TAC_BAR_H + 44, height - TAC_STATUS_H - 8
+    spot = sea_radar_spot
+    room = bottom - top - (408 if spot else 0)
+    radius = int(min(width - 60, room - 34) / 2)
+    centre = (width // 2, top + 17 + radius)
+    up = float(hdg or 0) if radar_orientation == "TRACK" else 0.0
+    sea_radar_layout.update(centre=centre, radius=radius, up=up)
+    draw_sea_radar_disc(surface, centre, radius, up)
+    for ring in (0.25, 0.5, 0.75, 1.0):
+        pygame.draw.circle(surface, (44, 74, 58), centre, int(radius * ring), 1)
+        surface.blit(small.render(f"{radar_range_options[radar_range_index] * ring:g}", True, (110, 160, 126)), (centre[0] + 4, centre[1] - int(radius * ring) + 2))
+    for mark in range(0, 360, 30):
+        a = math.radians(mark - up)
+        text = small.render(f"{mark:03d}", True, TAC_DIM)
+        surface.blit(text, text.get_rect(center=(centre[0] + math.sin(a) * (radius + 14), centre[1] - math.cos(a) * (radius + 10))))
+    a = math.radians(sea_radar_sweep - up)
+    pygame.draw.line(surface, (96, 190, 120), centre, (centre[0] + math.sin(a) * radius, centre[1] - math.cos(a) * radius))
+    a = math.radians(float(hdg or 0) - up)
+    pygame.draw.line(surface, TAC_BLUE, centre, (centre[0] + math.sin(a) * 26, centre[1] - math.cos(a) * 26), 2)
+
+    def mark_place(place, colour, box):
+        away = haversine(float(lat), float(long), *place) * 1852 / sea_radar_range_m() * radius
+        a = math.radians(haversine_bearing(float(lat), float(long), *place) - up)
+        if away <= radius:
+            x, y = centre[0] + math.sin(a) * away, centre[1] - math.cos(a) * away
+            if box:
+                pygame.draw.rect(surface, colour, (x - 11, y - 11, 22, 22), 1)
+            else:
+                pygame.draw.line(surface, colour, (x - 9, y), (x + 9, y))
+                pygame.draw.line(surface, colour, (x, y - 9), (x, y + 9))
+    if spot:
+        mark_place((spot["lat"], spot["lon"]), TAC_AMBER, True)
+    if ir_look:
+        mark_place(ir_look, TAC_RED, False)
+    cursor = internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0)
+    under = sea_radar_point(cursor)
+    text = "CLICK AN ECHO FOR A CLOSE LOOK"
+    if under:
+        text = f"BRG {haversine_bearing(float(lat), float(long), *under) % 360:03.0f}   RNG {haversine(float(lat), float(long), *under):.1f} NM"
+    surface.blit(small.render(text, True, TAC_DIM), (12, top - 2))
+    if spot:
+        draw_sea_radar_spot(surface, pygame.Rect(12, bottom - 400, width - 24, 400))
+    hf_buttons.append((pygame.Rect(centre[0] - radius, centre[1] - radius, 2 * radius, 2 * radius).move(LEFT_PANEL_WIDTH, 0), click_sea_radar))
+
+
+def draw_sea_radar_spot(surface, panel):
+    """The close look: the picture on the left, what can be told from it on the right."""
+    spot = sea_radar_spot
+    small, mono = cached_sys_font(TAC_FONT, 13), cached_sys_font(TAC_FONT, 15)
+    pygame.draw.rect(surface, TAC_PANEL, panel)
+    pygame.draw.rect(surface, TAC_LINE, panel, 1)
+    box = pygame.Rect(panel.x + 8, panel.y + 8, 384, 384)
+    if spot["power"] is not None and spot["picture"] is None:
+        bright = (sea_radar.spot_brightness(spot["power"], sea_radar_gain) * 255).astype(np.uint8)
+        picture = pygame.Surface(bright.shape[::-1], 0, 8)
+        picture.set_palette([(i, int(i * 0.86), int(i * 0.52)) for i in range(256)])
+        pygame.surfarray.blit_array(picture, bright.T)
+        spot["picture"] = pygame.transform.smoothscale(picture.convert(24), box.size)
+    if spot["picture"] is not None:
+        surface.blit(spot["picture"], box)
+    else:
+        text = "BELOW THE HORIZON" if spot["below"] else "LOOKING"
+        surface.blit(mono.render(text, True, TAC_AMBER), (box.x + 20, box.centery))
+    pygame.draw.rect(surface, TAC_LINE, box, 1)
+    x, y = box.right + 20, panel.y + 12
+    away, bearing = haversine(float(lat), float(long), spot["lat"], spot["lon"]), haversine_bearing(float(lat), float(long), spot["lat"], spot["lon"]) % 360
+    size = spot["size"]
+    lines = [
+        ("CLOSE LOOK", TAC_TEXT), (f"BRG {bearing:03.0f}   RNG {away:.1f} NM", TAC_TEXT), (f"{spot['lat']:.4f} {spot['lon']:.4f}", TAC_DIM),
+        (f"PICTURE {sea_radar.SPOT_SIZE * spot['cell']:.0f} M ACROSS", TAC_DIM), ("RADAR IS BELOW, SHADOWS FALL UPWARD", TAC_DIM), ("", TAC_DIM),
+        (f"MEASURED LENGTH ABOUT {size[0]:.0f} M" if size else "NOTHING CLEAR TO MEASURE", TAC_GREEN if size else TAC_AMBER),
+    ]
+    for text, colour in lines:
+        surface.blit(mono.render(text, True, colour), (x, y))
+        y += 24
+    y += 10
+    for label, wide, action in (
+        ("CLOSER", 74, lambda: step_sea_radar_spot(-1)), ("WIDER", 74, lambda: step_sea_radar_spot(1)),
+        ("POINT IR HERE", 116, lambda: slew_ir_camera(spot["lat"], spot["lon"])), ("CLOSE", 66, close_sea_radar_spot),
+    ):
+        rect = pygame.Rect(x, y, wide, 28)
+        hf_draw_button(surface, rect, label, action)
+        x = rect.right + 6
+
+
+# --- the IR camera's program ---
+
+def start_ir_camera():
+    """Open the camera's window. If it is open already, this does nothing."""
+    global ir_process, ir_socket, ir_address, ir_heard, ir_ready
+    if ir_process is not None and ir_process.poll() is None:
+        notify("The IR camera is open in its own window.", "info", "The IR camera")
+        return
+    if ir_socket is None:
+        ir_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ir_socket.bind(("127.0.0.1", 0))
+        ir_socket.setblocking(False)
+    command = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)]) + ["--ir-camera", str(ir_socket.getsockname()[1])]
+    surroundings = {name: value for name, value in os.environ.items() if name != "SDL_VIDEO_WINDOW_POS"}
+    try:
+        ir_process = subprocess.Popen(command, env=surroundings)
+    except OSError as exc:
+        notify(f"The IR camera did not start: {exc}", "error", "The IR camera")
+        return
+    ir_address, ir_heard, ir_ready = None, time.time(), False
+    notify("The IR camera is opening in its own window.", "info", "The IR camera")
+
+
+def slew_ir_camera(place_lat, place_lon):
+    ir_slew[:] = [ir_slew[0] + 1, place_lat, place_lon]
+    if ir_process is None:
+        start_ir_camera()
+
+
+def stop_ir_camera():
+    global ir_process, ir_look, ir_address
+    if ir_process is not None and ir_process.poll() is None:
+        ir_process.terminate()
+    ir_process = ir_look = ir_address = None
+
+
+def ir_camera_state(packages=False):
+    own = (float(lat), float(long))
+    sea = sea_conditions()
+    ships = []
+    for contact, title, kind in ships_above_water():
+        east, north = metres_from_own(float(contact.contact_lat), float(contact.contact_long), own)
+        ships.append((math.hypot(east, north), {
+            "id": int(getattr(contact, "track_number", 0) or 0), "model": title, "kind": kind, "lat": round(float(contact.contact_lat), 6),
+            "lon": round(float(contact.contact_long), 6), "hdg": round(float(getattr(contact, "bearing", 0) or 0), 1), "kt": round(float(getattr(contact, "speed", 0) or 0), 1),
+        }))
+    ships.sort(key=lambda row: row[0])
+    state = {
+        "lat": own[0], "lon": own[1], "alt_m": sensor_height_m(), "hdg": float(hdg or 0), "wind_ms": sea["wind_ms"], "wind_from": sea["wind_from"],
+        "air_c": sea["air_c"], "sea_c": sea["sea_c"], "utc": sea["utc"], "rain": sea["rain"], "vis_m": sea["vis_m"], "ships": [ship for _, ship in ships[:120]],
+    }
+    if ir_slew[0]:
+        state["slew"] = list(ir_slew)
+    if packages:
+        state["packages"] = msfs_model_packages()
+    return state
+
+
+def update_ir_camera():
+    """Main loop: send the camera what is out there, and hear where it looks."""
+    global ir_address, ir_look, ir_next_send, ir_heard, ir_process, ir_ready
+    if ir_process is None:
+        return
+    if ir_process.poll() is not None:
+        if not ir_ready:
+            notify("The IR camera could not open. It needs a graphics card with OpenGL 3.3.", "error", "The IR camera")
+        stop_ir_camera()
+        return
+    now, wants_packages = time.time(), False
+    while True:
+        try:
+            data, sender = ir_socket.recvfrom(4096)
+        except OSError:  # nothing more
+            break
+        try:
+            said = json.loads(data)
+        except ValueError:
+            continue
+        if sender[0] != "127.0.0.1" or not isinstance(said, dict) or not said.get("ir"):
+            continue
+        ir_address, ir_heard, ir_ready = sender, now, True
+        ir_look = tuple(said["look"]) if said.get("look") else None
+        wants_packages = wants_packages or bool(said.get("need"))
+        if said.get("closed"):
+            stop_ir_camera()
+            return
+    if ir_address and now >= ir_next_send and sensors_usable() and not in_menu:
+        ir_next_send = now + IR_SEND_SECONDS
+        try:
+            ir_socket.sendto(json.dumps(ir_camera_state(wants_packages)).encode("utf-8"), ir_address)
+        except OSError as exc:
+            print(f"IR camera: {exc}")
 
 
 load_iuss(config.get("iuss") if isinstance(config, dict) else None)
@@ -23493,6 +24137,9 @@ while running:
             spectrogram_ui.update()
     update_dipper_page_history()
     update_iuss()
+    update_sea_weather()
+    update_sea_radar()
+    update_ir_camera()
     update_spectrogram_listener()
     #draw_contact_menu()
     if display_mode == "MAP":
@@ -23524,6 +24171,8 @@ while running:
             draw_dipper_page(map_surf)
         elif display_mode == "IUSS":
             draw_iuss_page(map_surf)
+        elif display_mode == "SEA RADAR":
+            draw_sea_radar_page(map_surf)
         else:
             draw_map_background(map_surf)
         if display_mode not in HF_MODES:
@@ -23578,6 +24227,7 @@ while running:
     pygame.display.update()
  
 stop_listen_audio()
+stop_ir_camera()
 close_multiplayer_socket()
 clear_crash_recovery_snapshot()
 pygame.quit()

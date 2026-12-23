@@ -134,3 +134,18 @@ Set your own arrays (up to 8) in `config.json`:
 `"iuss": {"enabled": true, "arrays": [{"name": "ROCKALL", "lat": 56.8, "lon": -11.8}]}`
 
 The places, the gain and the frequency are game values, not real ones.
+
+## Merchant Ship Noise
+
+Background noise from distant shipping depends on where the sonar is. It used to be 56 dB everywhere (at 100 Hz and below, falling 9 dB for ten times the frequency). Now `assets/shipping_noise.npz` gives it for the whole world in 0.25 degree steps, and it is used for detection, spectrograms, LISTEN, torpedoes, passive dipping and IUSS.
+
+| Place | dB | Status bar |
+| --- | ---: | --- |
+| English Channel, North Sea, Irish Sea | 57-58 | HEAVY |
+| Faroes, Shetland, Bay of Biscay | 55-56 | BUSY |
+| Porcupine, Norwegian Sea (south), mid-Atlantic, Rockall | 52-53 | MODERATE |
+| South Pacific | 50 | LIGHT |
+
+- Source: [World Bank / IMF Global Shipping Traffic Density](https://datacatalog.worldbank.org/search/dataset/0037580), AIS positions 2015-2021, all ships, CC BY 4.0. Changed: cleaned, made coarser and turned into noise.
+- Made by `tools/make_shipping_noise.py`: noise from all ships within 300 NM that land doesn't hide. It takes no account of shallow water, and there is no season or time of day.
+- Set so the middle level around the UK is the old 56 dB. Differences are 10/17 of those at sea, because sound in vASW fades more slowly, and stay within 50-62 dB (light to heavy shipping on the Wenz curves).

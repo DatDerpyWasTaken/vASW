@@ -39,6 +39,7 @@ import danger_areas
 import types
 import iuss
 import possub
+import shipping_noise
 import web_relay
 import pyaudio
 from queue import Queue
@@ -8620,7 +8621,7 @@ class Sonobuoy(pygame.sprite.Sprite):
                         buoy_depth_m(self),
                         path
                     )
-                    tone_snr = tone_received_db - difar_background_noise_db(tone.freq)
+                    tone_snr = tone_received_db - difar_background_noise_db(tone.freq, (sono_lat, sono_lon))
                     if tone_snr < DIFAR_MIN_SNR_DB:
                         continue
                     if best_snr is None or tone_snr > best_snr:
@@ -8818,7 +8819,8 @@ class Torpedo:
         distance_nm = world_distance_nm(self.pos, contact_pos)
         best_snr = None
         best_frequency_error = None
-        path = seabed_path(*pix_to_latlong(self.pos.x, self.pos.y), contact.contact_lat, contact.contact_long)
+        own_place = pix_to_latlong(self.pos.x, self.pos.y)
+        path = seabed_path(*own_place, contact.contact_lat, contact.contact_long)
         for tone in contact.tones:
             frequency_error = abs(tone.freq - self.target_frequency)
             if frequency_error > max(180.0, self.target_frequency * 0.22):
@@ -8831,7 +8833,7 @@ class Torpedo:
                 getattr(contact, "depth", 0),  # the torpedo dives to its target
                 path
             )
-            snr = received_db - difar_background_noise_db(tone.freq)
+            snr = received_db - difar_background_noise_db(tone.freq, own_place)
             if best_snr is None or snr > best_snr:
                 best_snr = snr
                 best_frequency_error = frequency_error
@@ -9358,7 +9360,8 @@ class SpectrogramUI:
             contacts,
             random.randint(60, 85),
             (1, min(3499, fs / 2 - 1)),
-            self.sono.channel
+            self.sono.channel,
+            pix_to_latlong(self.sono.x, self.sono.y)
         )
 
 
@@ -12940,13 +12943,33 @@ def difar_transmission_loss(distance_nmi, freq_hz):
     return circular_spreading_loss(distance_nmi) + prop_absorption_loss(distance_nmi, freq_hz / 1000)
 
 
-def difar_background_noise_db(freq_hz):
+def difar_background_noise_db(freq_hz, place=None):
+    """Noise from merchant ships, wind and the receiver. place is (lat, lon): how busy the sea is there."""
     freq_hz = max(10.0, float(freq_hz))
-    low_frequency_shipping = 56.0 - 9.0 * math.log10(max(freq_hz / 100.0, 1.0))
+    low_frequency_shipping = shipping_noise.level_db(place) - 9.0 * math.log10(max(freq_hz / 100.0, 1.0))
     wind_sea_noise = 42.0 + 12.0 * math.log10(max(freq_hz / 1000.0, 0.1))
     electronics_floor = 34.0
     powers = [10 ** (level / 10) for level in (low_frequency_shipping, wind_sea_noise, electronics_floor)]
     return 10 * math.log10(sum(powers))
+
+
+background_shapes = {}
+
+
+def background_at_place(background, fs, place):
+    """Make background sound as loud at each frequency as the sea is at this place."""
+    level = round(shipping_noise.level_db(place) * 2) / 2
+    if level == shipping_noise.USUAL_DB:
+        return background
+    key = (level, len(background), fs)
+    if key not in background_shapes:
+        if len(background_shapes) > 200:
+            background_shapes.clear()
+        points = np.geomspace(10.0, fs / 2, 60)
+        change = [difar_background_noise_db(hz, place) - difar_background_noise_db(hz) for hz in points]
+        frequencies = np.fft.rfftfreq(len(background), 1.0 / fs)
+        background_shapes[key] = 10 ** (np.interp(frequencies, points, change) / 20.0)
+    return np.fft.irfft(np.fft.rfft(background) * background_shapes[key], len(background))
 
 
 def difar_received_db(source_db, distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, path=None, water=None):
@@ -13050,7 +13073,7 @@ def build_passive_difar_emitter_detection(source, source_lat, source_lon, sono_l
     distance_nm = haversine(source_lat, source_lon, sono_lat, sono_lon)
     path = seabed_path(source_lat, source_lon, sono_lat, sono_lon)
     received_db = difar_received_db(source_db, distance_nm, freq_hz, path=path)
-    snr_db = received_db - difar_background_noise_db(freq_hz)
+    snr_db = received_db - difar_background_noise_db(freq_hz, (sono_lat, sono_lon))
     if snr_db < DIFAR_MIN_SNR_DB:
         return None
 
@@ -13303,8 +13326,13 @@ def water_impact_audible(sono_channel, max_distance_nm=4):
 
 
 
+def buoy_place(sono_channel):
+    buoy = get_sonobuoy_by_channel(sono_channel)
+    return None if buoy is None else pix_to_latlong(buoy.x, buoy.y)
+
+
 def generate_signal_chunk(fs, chunk_duration, contacts,
-                          background_db, background_range, sono_channel):
+                          background_db, background_range, sono_channel, place=None):
     """Build one synthetic audio/spectrogram chunk for a sonobuoy channel."""
 
     t = np.linspace(0, chunk_duration, int(fs * chunk_duration), endpoint=False)
@@ -13327,6 +13355,8 @@ def generate_signal_chunk(fs, chunk_duration, contacts,
         chunk_duration,
         10 ** (background_db / 20)
     )
+    if place is not None:
+        background = background_at_place(background, fs, place)
 
     return (signal + background).astype(np.float32)
 
@@ -13444,7 +13474,8 @@ def listen_audio_worker_loop():
                 contacts,
                 58,
                 (1, min(3499, fs / 2 - 1)),
-                int(slot.selected)
+                int(slot.selected),
+                buoy_place(slot.selected)
             )
             audio = normalize_listen_audio(audio)
             stream.write(audio.tobytes(), exception_on_underflow=False)
@@ -20627,7 +20658,8 @@ def add_dipper_sound():
     row = 0
     if own_dipper.listening():
         signal = generate_signal_chunk(
-            fs, DIPPER_CHUNK_SECONDS, contacts, random.randint(60, 85), (1, min(3499, fs / 2 - 1)), own_dipper.channel
+            fs, DIPPER_CHUNK_SECONDS, contacts, random.randint(60, 85), (1, min(3499, fs / 2 - 1)), own_dipper.channel,
+            pix_to_latlong(own_dipper.x, own_dipper.y)
         )
         level = 20.0 * np.log10(np.abs(np.fft.rfft(signal[:len(dipper_window)] * dipper_window))[:DIPPER_BINS] + 1e-6)
         row = np.clip((level - np.median(level) - 4.0) * 6.5, 0, 255)
@@ -20963,7 +20995,7 @@ def iuss_arrivals(array, sources, now):
         for freq, db, harmonics, drop in source.tones:
             if freq > iuss.HIGH_HZ:
                 continue
-            level = iuss.GAIN_DB + difar_received_db(db, distance, freq, source.depth, array["depth"], path, array["water"]) - difar_background_noise_db(freq)
+            level = iuss.GAIN_DB + difar_received_db(db, distance, freq, source.depth, array["depth"], path, array["water"]) - difar_background_noise_db(freq, place)
             heard = doppler_shifted_frequency(freq, source, *place)
             found.extend((heard * n, bearing, level - drop * (n - 1)) for n in range(1, harmonics + 1) if heard * n <= iuss.HIGH_HZ)
     return found
@@ -21217,6 +21249,7 @@ def draw_game_bars(surface):
             parts.append(text)
         if not player_is_ship_or_sub():
             parts.append(f"ALT {float(alt or 0):.0f}")
+        parts.append(f"SHIP NOISE {shipping_noise.describe((lat, long))}")
     cursor = internal_mouse_pos(pygame.mouse.get_pos())
     if display_mode in ("MAP", "RADAR") and internal_pos_on_right_display(cursor) and not point_over_game_bars(cursor):
         world = right_display_pos_to_world(cursor)
@@ -23362,7 +23395,7 @@ while running:
                         buoy_depth_m(sono),
                         path
                     )
-                    received_snr = received_db - difar_background_noise_db(tone.freq)
+                    received_snr = received_db - difar_background_noise_db(tone.freq, (sono_lat, sono_lon))
                     if received_snr < DIFAR_MIN_SNR_DB:
                         tone.received_db.pop(str(sono.channel), None)
                         tone.received_freq.pop(str(sono.channel), None)

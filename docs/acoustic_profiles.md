@@ -118,3 +118,23 @@ The contact creation menu has `Whale`, `Dolphin`, and `Krill` under `Biological`
 | Torpedo explosion | Torpedo Explosion | 120 | 145 | default | default |
 
 In PASSIVE a dipping sonar sends nothing and hears exactly what a DIFAR at the same place and depth hears.
+
+## IUSS Seabed Arrays
+
+Eight fixed arrays listen between 30 and 1000 Hz. Each one builds the sound at 40 hydrophones about every 25 seconds and measures the lines and bearings from it. It uses the same losses as the sonobuoys, with the water at the array. Reports come every 10 minutes, 3 minutes late, and use about the last 5 minutes of listening.
+
+- One array hears a submarine: a dotted yellow bearing line on the map.
+- Two arrays agree: a yellow `IUSS` area, 4 degrees either side of both bearings. It grows by 8 NM an hour and goes after an hour without a new report.
+- Two lines that fit a submarine and not one ship are needed, so merchant traffic sometimes gives false areas.
+
+| Strength | Gain over one hydrophone |
+| --- | ---: |
+| LOW (default) | 20 dB |
+| NORMAL | 25 dB |
+| HIGH | 30 dB |
+
+Set your own arrays (up to 8) in `config.json`:
+
+`"iuss": {"enabled": true, "strength": "LOW", "arrays": [{"name": "ROCKALL", "lat": 56.8, "lon": -11.8}]}`
+
+The places and strengths are game values, not real ones.

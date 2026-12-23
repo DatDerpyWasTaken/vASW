@@ -36,6 +36,8 @@ import vlf_comms
 import sea_route
 import secret_store
 import danger_areas
+import types
+import iuss
 import possub
 import web_relay
 import pyaudio
@@ -193,7 +195,7 @@ DIFAR_DETECTION_UPDATE_INTERVAL_SEC = 0.20
 DIFAR_HIDDEN_DETECTION_UPDATE_INTERVAL_SEC = 1.50
 DIFAR_DETECTION_UPDATE_JITTER_SEC = 0.45
 SOUND_SPEED_MPS = 1500.0
-APP_VERSION = "0.3.14"
+APP_VERSION = "0.3.15"
 GITHUB_OWNER = "DatDerpyWasTaken"
 GITHUB_REPO = "vASW"
 GITHUB_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -5883,9 +5885,9 @@ def sound_speed_at_depth(depth_m):
     return water_speed(local_water(), depth_m)
 
 
-def layer_share_crossed(source_depth_m, receiver_depth_m):
+def layer_share_crossed(source_depth_m, receiver_depth_m, water=None):
     """How much of the layer lies between two depths, 0 to 1."""
-    top, bottom = local_water().layer_band()
+    top, bottom = (water or local_water()).layer_band()
     upper, lower = sorted((source_depth_m, receiver_depth_m))
     return max(0.0, min(lower, bottom) - max(upper, top)) / (bottom - top)
 
@@ -5929,7 +5931,7 @@ def announce_buoy_depth(buoy):
         notify(f"Buoy {buoy.channel}: hydrophone at {actual_ft:.0f} ft", "info")
 
 
-def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, water_depth_m=None):
+def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, water_depth_m=None, water=None):
     bottom = seabed_depth if water_depth_m is None else float(water_depth_m)
     distance_nmi = max(0.0, float(distance_nmi))
     source_depth_m = max(0.0, float(source_depth_m or 0))
@@ -5937,9 +5939,9 @@ def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receive
     freq_khz = max(0.05, float(freq_hz) / 1000.0)
     extra_loss = 0.0
 
-    water = local_water()
+    water = water or local_water()
     layer_top, layer_bottom = water.layer_band()
-    crossed = layer_share_crossed(source_depth_m, receiver_depth_m)
+    crossed = layer_share_crossed(source_depth_m, receiver_depth_m, water)
     if crossed > 0:
         # Up close, sound goes through steeply and is hardly bent. Low tones also leak through better.
         closeness = min(1.0, distance_nmi / 2.0)
@@ -12947,12 +12949,12 @@ def difar_background_noise_db(freq_hz):
     return 10 * math.log10(sum(powers))
 
 
-def difar_received_db(source_db, distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, path=None):
-    """path is seabed_path() between the two ends, or None to leave the seabed out."""
+def difar_received_db(source_db, distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, path=None, water=None):
+    """path is seabed_path() between the two ends, or None to leave the seabed out. water is the player's if not given."""
     return (
         source_db -
         difar_transmission_loss(distance_nmi, freq_hz) -
-        environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m, receiver_depth_m, path["mean"] if path else None) -
+        environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m, receiver_depth_m, path["mean"] if path else None, water) -
         seabed_path_loss(path, distance_nmi, freq_hz, source_depth_m, receiver_depth_m)
     )
 
@@ -18238,7 +18240,7 @@ HF_DEFAULT_URL = "https://modvirtual.net/api/map/hf"
 HF_FETCH_SECONDS = 15.0
 HF_DEPTH_RATE_MPS = 2.0
 HF_RETRY_SECONDS = 120.0
-HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER")
+HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER", "IUSS")
 hf_results = Queue()
 hf_fetch_running = False
 hf_last_fetch = 0.0
@@ -19186,6 +19188,9 @@ vlf_mode_button = pygame_gui.elements.UIButton(
 dipper_mode_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((1400, 10), (64, 28)), text="DIPPER", manager=manager
 )
+iuss_mode_button = pygame_gui.elements.UIButton(
+    relative_rect=pygame.Rect((1350, 10), (48, 28)), text="IUSS", manager=manager
+)
 vlf_station_dropdown = force_dropdown_down(pygame_gui.elements.UIDropDownMenu(
     options_list=list(vlf_comms.STATIONS), starting_option="ANTHORN",
     relative_rect=pygame.Rect((LEFT_PANEL_WIDTH + 24, 106), (170, 30)), manager=manager, expansion_height_limit=220
@@ -19200,7 +19205,7 @@ vlf_value_entry = pygame_gui.elements.UITextEntryLine(
     relative_rect=pygame.Rect((LEFT_PANEL_WIDTH + 326, 174), (400, 30)), manager=manager
 )
 vlf_widgets = (vlf_station_dropdown, vlf_to_entry, vlf_key_entry, vlf_word_dropdown, vlf_value_entry)
-hf_tab_buttons = (hf_receivers_button, hf_decrypt_mode_button, hf_orders_mode_button, vlf_mode_button, dipper_mode_button)
+hf_tab_buttons = (hf_receivers_button, hf_decrypt_mode_button, hf_orders_mode_button, vlf_mode_button, dipper_mode_button, iuss_mode_button)
 hf_decrypt_widgets = (hf_cipher_entry, hf_key_entry, hf_decrypt_button, hf_clear_button)
 for _hf_widget in hf_tab_buttons + hf_decrypt_widgets + (hf_tune_entry,) + order_widgets + vlf_widgets:
     _hf_widget.hide()
@@ -19900,7 +19905,7 @@ depth_labels_visible = True
 MAP_OPTIONS = (
     ("DANGER AREAS", "danger_areas_visible"), ("AREA NAMES", "danger_area_names_visible"),
     ("DEPTH LINES", "depth_lines_visible"), ("DEPTH NUMBERS", "depth_labels_visible"),
-    ("POSSUB AREAS", "possub_visible"),
+    ("POSSUB AREAS", "possub_visible"), ("IUSS BEARINGS", "iuss_bearings_visible"),
 )
 map_options_open = False
 searches_open = False
@@ -19944,7 +19949,7 @@ def draw_small_button(surface, rect, label, action, mouse, lit=False):
 
 
 def possub_shown_areas():
-    return possub_areas + host_possubs() if possub_visible else []
+    return possub_areas + iuss_shown_areas() + host_possubs() if possub_visible else []
 
 
 def host_possubs():
@@ -19960,11 +19965,11 @@ def changed_possubs():
 def possubs_for_state():
     """The newest areas, as many as leave room for the contacts in a network packet."""
     sent, points = [], 0
-    for area in reversed(possub_areas):
+    for area in reversed(possub_areas + iuss_areas):
         points += len(area["points"]) + 4
         if points > 400:
             break
-        sent.append({**area, "points": [[round(value, 5) for value in point] for point in area["points"]]})
+        sent.append({"label": area["label"], "time": area["time"], "points": [[round(value, 5) for value in point] for point in area["points"]]})
     return sent[::-1]
 
 
@@ -20002,7 +20007,8 @@ def add_possub(text):
 
 
 def delete_possub(area):
-    possub_areas[:] = [item for item in possub_areas if item is not area]
+    for areas in (possub_areas, iuss_areas):
+        areas[:] = [item for item in areas if item is not area]
     changed_possubs()
 
 
@@ -20062,7 +20068,8 @@ def draw_possub_panel(surface, mouse):
     if not possub_open:
         return
     small = cached_sys_font(TAC_FONT, 13)
-    rows = [(area, True) for area in possub_areas] + [(area, False) for area in host_possubs()]
+    rows = [(area, True, "") for area in possub_areas] + [(area, True, "FROM IUSS") for area in iuss_shown_areas()]
+    rows += [(area, False, "FROM HOST") for area in host_possubs()]
     panel = pygame.Rect(0, button.bottom + 4, 500, 0)
     panel.right = map_options_button_rect().right
     fit = max(1, (canvas_height - TAC_STATUS_H - panel.y - 240) // POSSUB_ROW_H)
@@ -20089,11 +20096,11 @@ def draw_possub_panel(surface, mouse):
     text, colour = possub_message if possub_message[0] else ("54.2, -5.1   54.2N 5.1W   5412N 00506W", TAC_DIM)
     for index, line in enumerate(hf_wrap(text, small, entry.width)[:2]):
         surface.blit(small.render(line, True, colour), (entry.x, y + 32 + index * 14))
-    for index, (area, own) in enumerate(rows[:fit]):
+    for index, (area, own, origin) in enumerate(rows[:fit]):
         row = pygame.Rect(panel.x + 4, panel.y + 220 + index * POSSUB_ROW_H, panel.width - 8, POSSUB_ROW_H)
         pygame.draw.line(surface, TAC_BAR, (row.x + 8, row.y), (row.right - 8, row.y))
         surface.blit(cached_sys_font(TAC_FONT, 14, True).render(area["label"], True, POSSUB_YELLOW), (row.x + 8, row.y + 5))
-        about = f"{area['time']}   {len(area['points'])} POINTS   {possub.area_nm2(area['points']):,.0f} SQ NM" + ("" if own else "   FROM HOST")
+        about = f"{area['time']}   {len(area['points'])} POINTS   {possub.area_nm2(area['points']):,.0f} SQ NM   {origin}"
         surface.blit(small.render(about, True, TAC_DIM), (row.x + 8, row.y + 24))
         x = row.right - 60
         if own:
@@ -20129,6 +20136,15 @@ def draw_map_possubs(surface, zoom, half, centre):
                 pygame.draw.line(surface, POSSUB_YELLOW, *line, 2)
         middle = np.mean(corners, axis=0)
         draw_possub_label(surface, area, (max(50, min(width - 50, middle[0])), max(TAC_BAR_H + 50, min(height - 50, middle[1]))))
+    if not iuss_bearings_visible or not iuss_shown():
+        return
+    for place, track in iuss_lone_tracks:  # only one array hears it: somewhere along this line
+        world = np.array([latlong_to_pix(*iuss.along(*place, track["bearing"], reach)) for reach in range(0, 181, 20)])
+        points = ((world - centre) * zoom + half).tolist()
+        for start, end in zip(points, points[1:]):
+            line = surface.get_rect().inflate(8, 8).clipline(start, end)
+            if line:
+                draw_dotted_line(surface, POSSUB_YELLOW, *line, 1, 10, 8)
 
 
 def draw_radar_possubs(surface, own_lat, own_lon, center, radar_radius, pixels_per_nm, rotation_deg):
@@ -20429,7 +20445,7 @@ def draw_map_background(surface):
     """Coast outlines only, placed by the same calculation as every symbol."""
     zoom = float(map_layer.zoom)
     size = surface.get_size()
-    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, possub_visible, possub_revision, multiplayer_role)
+    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, possub_visible, possub_revision, multiplayer_role, iuss_bearings_visible, MULTIPLAYER_PLAYER_TYPE)
     if coast_cache["key"] != key:
         if coast_cache["surface"] is None or coast_cache["surface"].get_size() != size:
             coast_cache["surface"] = pygame.Surface(size).convert()
@@ -20682,6 +20698,19 @@ def mark_dipper_frequency():
     dipper_marker_hz = None if dipper_marker_hz is not None and abs(hz - dipper_marker_hz) <= near else hz
 
 
+def history_picture(rows, low, high, size):
+    """Rows of sound levels as a waterfall, newest at the bottom, showing columns low to high."""
+    width, height = size
+    first = np.minimum(np.linspace(low, high, width, endpoint=False).astype(int), rows.shape[1] - 1)
+    last = max(first[-1] + 1, min(rows.shape[1], int(math.ceil(high))))
+    picture = np.maximum.reduceat(rows[:, first[0]:last], first - first[0], axis=1)
+    image = pygame.surfarray.make_surface(dipper_colours[picture].swapaxes(0, 1))
+    surface = pygame.Surface(size)
+    surface.fill(tuple(int(value) for value in dipper_colours[0]))
+    surface.blit(image, (0, height - image.get_height()))
+    return surface
+
+
 def dipper_waterfall_surface(size, passive):
     """The visible part of the history. Lines narrower than a pixel keep their strength."""
     key = (dipper_history_version, tuple(dipper_view), size, passive)
@@ -20694,14 +20723,7 @@ def dipper_waterfall_surface(size, passive):
             shown = dipper_pings[-max(1, height // 5):]
             rows = np.repeat(shown, 5, axis=0)
             low, high = 0.0, float(DIPPER_RANGE_BINS)
-        first = np.minimum(np.linspace(low, high, width, endpoint=False).astype(int), rows.shape[1] - 1)
-        last = max(first[-1] + 1, min(rows.shape[1], int(math.ceil(high))))
-        picture = np.maximum.reduceat(rows[:, first[0]:last], first - first[0], axis=1)
-        image = pygame.surfarray.make_surface(dipper_colours[picture].swapaxes(0, 1))
-        surface = pygame.Surface(size)
-        surface.fill(tuple(int(value) for value in dipper_colours[0]))
-        surface.blit(image, (0, height - image.get_height()))
-        dipper_plot_cache.update(key=key, surface=surface)
+        dipper_plot_cache.update(key=key, surface=history_picture(rows, low, high, size))
     return dipper_plot_cache["surface"]
 
 
@@ -20820,10 +20842,273 @@ def draw_dipper_page(surface):
             surface.blit(mono.render(text, True, TAC_TEXT), (column_x, y + 20 + index * 22))
 
 
+# --- IUSS: fixed arrays on the seabed ---
+# The host's arrays listen all the time. Now and then a report comes in, some
+# minutes late: POSSUB areas where two arrays agree, bearings where one hears it.
+IUSS_LOOK_GAP_SECONDS = 3.0  # one array at a time
+IUSS_LOOKS = 12  # used for a report: about five minutes
+IUSS_REPORT_SECONDS = 600.0
+IUSS_FIRST_REPORT_SECONDS = 300.0
+IUSS_DELAY_SECONDS = 180.0
+IUSS_AREA_LIFE_SECONDS = 3600.0
+IUSS_ROWS = 400
+IUSS_SAME_AREA_NM = 15.0
+iuss_enabled = True
+iuss_strength = "LOW"
+iuss_arrays = []
+iuss_areas = []
+iuss_lone_tracks = []  # [((lat, lon), track)] from the last report
+iuss_pending = []  # reports on their way
+iuss_job = None
+iuss_next_array = 0
+iuss_next_look = 0.0
+iuss_next_report = None
+iuss_last_grow = 0.0
+iuss_report_time = ""
+iuss_selected = 0
+iuss_bearings_visible = True
+iuss_random = np.random.default_rng()
+iuss_plot_cache = {"key": None, "surface": None}
+
+
+def iuss_config():
+    return {
+        "enabled": iuss_enabled, "strength": iuss_strength,
+        "arrays": [{"name": item["name"], "lat": item["place"][0], "lon": item["place"][1]} for item in iuss_arrays],
+    }
+
+
+def load_iuss(section):
+    """Set up the arrays from the scenario, with nothing heard yet."""
+    global iuss_enabled, iuss_strength, iuss_next_report, iuss_selected, iuss_report_time, iuss_next_array
+    section = section if isinstance(section, dict) else {}
+    iuss_enabled = bool(section.get("enabled", True))
+    iuss_strength = section.get("strength") if section.get("strength") in iuss.STRENGTHS else "LOW"
+    iuss_arrays[:] = [{
+        "name": name, "place": (lat_value, lon_value), "depth": sea_depth_at(lat_value, lon_value) or 500.0,
+        "water": None, "looks": [], "count": 0, "tracks": [], "reported": [],
+        "gram": np.zeros((IUSS_ROWS, iuss.HIGH_HZ - iuss.LOW_HZ + 1), dtype=np.uint8),
+    } for name, lat_value, lon_value in iuss.load_arrays(section.get("arrays"))]
+    for items in (iuss_areas, iuss_lone_tracks, iuss_pending):
+        items.clear()
+    iuss_next_report, iuss_selected, iuss_report_time, iuss_next_array = None, 0, "", 0
+    changed_possubs()
+
+
+def set_iuss(enabled=None, strength=None):
+    global iuss_enabled, iuss_strength
+    if strength is not None:
+        iuss_strength = strength
+    if enabled is not None:
+        iuss_enabled = enabled
+        if not enabled:
+            for items in (iuss_areas, iuss_lone_tracks, iuss_pending):
+                items.clear()
+            changed_possubs()
+    if isinstance(config, dict):
+        config["iuss"] = iuss_config()  # SAVE and crash recovery keep it
+
+
+def iuss_shown():
+    """Not for submarines, and a player who joined gets the host's areas instead."""
+    return iuss_enabled and multiplayer_role != "JOIN" and not player_is_submarine()
+
+
+def iuss_shown_areas():
+    return iuss_areas if iuss_shown() else []
+
+
+def iuss_sources():
+    """What is making noise, copied so another thread can work on it."""
+    return [types.SimpleNamespace(
+        key=id(contact), contact_lat=float(contact.contact_lat), contact_long=float(contact.contact_long),
+        speed=float(getattr(contact, "speed", 0) or 0), bearing=float(getattr(contact, "bearing", 0) or 0),
+        depth=float(getattr(contact, "depth", 0) or 0),
+        # A whale only calls part of the time.
+        tones=[(tone.freq, tone.db - (12.0 if isinstance(tone, WhaleCallTone) else 0.0), tone.harmonics, tone.harmonic_drop) for tone in contact.tones]
+    ) for contact in contacts if getattr(contact, "tones", None) and not is_dicass_ping_contact(contact)]
+
+
+def iuss_arrivals(array, sources, gain_db, now):
+    """The sound reaching one array: (Hz, bearing, dB over the noise)."""
+    place = array["place"]
+    if array["water"] is None:  # its own, not the player's
+        array["water"] = XBT(*place, array["depth"], label="IUSS")
+        array["water"].update()
+    found = []
+    for source in sources:
+        distance = haversine(*place, source.contact_lat, source.contact_long)
+        if distance > iuss.MAX_RANGE_NM:
+            continue
+        path = seabed_path(source.contact_lat, source.contact_long, *place)
+        if path and path["land"]:
+            continue
+        bearing = haversine_bearing(*place, source.contact_lat, source.contact_long) + iuss.wander(source.key, array["name"], now)
+        for freq, db, harmonics, drop in source.tones:
+            if freq > iuss.HIGH_HZ:
+                continue
+            level = gain_db + difar_received_db(db, distance, freq, source.depth, array["depth"], path, array["water"]) - difar_background_noise_db(freq)
+            heard = doppler_shifted_frequency(freq, source, *place)
+            found.extend((heard * n, bearing, level - drop * (n - 1)) for n in range(1, harmonics + 1) if heard * n <= iuss.HIGH_HZ)
+    return found
+
+
+def run_iuss_look(array, sources, gain_db):
+    """One array listens once. Runs in its own thread."""
+    try:
+        power, lines = iuss.look(iuss_arrivals(array, sources, gain_db, time.time()), iuss_random)
+        array["looks"] = (array["looks"] + [lines])[-IUSS_LOOKS:]
+        array["tracks"] = iuss.tracks(array["looks"])
+        row = np.clip((10.0 * np.log10(power) - 0.1) * 110.0, 1, 255)
+        array["gram"] = np.vstack((array["gram"][1:], row[None].astype(np.uint8)))
+        array["count"] += 1
+    except Exception as exc:
+        print(f"[IUSS] {array['name']} failed: {exc}")
+
+
+def make_iuss_report(now):
+    """Put what the arrays have measured on its way."""
+    heard = [(array["place"], list(array["tracks"])) for array in iuss_arrays]
+    fixes, alone = iuss.fixes(heard, lambda a, b: sea_depth_at(a, b) != 0.0)
+    iuss_pending.append({"due": now + IUSS_DELAY_SECONDS, "time": now, "heard": [items for _, items in heard], "fixes": fixes, "alone": alone})
+
+
+def receive_iuss_report(report):
+    global iuss_report_time
+    iuss_report_time = datetime.datetime.fromtimestamp(report["time"], datetime.timezone.utc).strftime("%H%MZ")
+    for array, items in zip(iuss_arrays, report["heard"]):
+        array["reported"] = items
+    iuss_lone_tracks[:] = report["alone"]
+    updated = []
+    for fix in report["fixes"]:
+        old = next((
+            area for area in iuss_areas if area["like"] == fix["like"] and not any(area is item for item in updated)
+            and iuss.distance_nm(area["middle"], fix["middle"]) <= IUSS_SAME_AREA_NM + fix["spread"]
+        ), None)
+        if old is None:
+            used = {area["label"] for area in iuss_areas}
+            old = {"label": next(f"IUSS {n}" for n in range(1, 1000) if f"IUSS {n}" not in used)}
+            iuss_areas.append(old)
+            if iuss_shown():
+                notify(f"IUSS report: possible submarine, sounds like {fix['like']}. See {old['label']} on the map.", "warn")
+        old.update(
+            time=iuss_report_time, born=report["time"], middle=fix["middle"], corners=fix["corners"], like=fix["like"],
+            points=iuss.grown(fix["middle"], fix["corners"], (time.time() - report["time"]) / 3600.0)
+        )
+        updated.append(old)
+    changed_possubs()
+
+
+def update_iuss():
+    """Main loop: start the next look, and handle reports and ageing areas."""
+    global iuss_job, iuss_next_array, iuss_next_look, iuss_next_report, iuss_last_grow
+    if not iuss_enabled or multiplayer_role == "JOIN" or (in_menu and not multiplayer_is_host_role()):
+        return
+    now = time.time()
+    if iuss_next_report is None:
+        iuss_next_report = now + IUSS_FIRST_REPORT_SECONDS
+    if now >= iuss_next_look and (iuss_job is None or not iuss_job.is_alive()):
+        iuss_next_look = now + IUSS_LOOK_GAP_SECONDS
+        array = iuss_arrays[iuss_next_array % len(iuss_arrays)]
+        iuss_next_array += 1
+        iuss_job = Thread(target=run_iuss_look, args=(array, iuss_sources(), iuss.STRENGTHS[iuss_strength]), daemon=True)
+        iuss_job.start()
+    if now >= iuss_next_report:
+        iuss_next_report = now + IUSS_REPORT_SECONDS
+        make_iuss_report(now)
+    while iuss_pending and now >= iuss_pending[0]["due"]:
+        receive_iuss_report(iuss_pending.pop(0))
+    if iuss_areas and now - iuss_last_grow >= 60.0:
+        iuss_last_grow = now
+        iuss_areas[:] = [area for area in iuss_areas if now - area["born"] < IUSS_AREA_LIFE_SECONDS]
+        for area in iuss_areas:
+            area["points"] = iuss.grown(area["middle"], area["corners"], (now - area["born"]) / 3600.0)
+        changed_possubs()
+
+
+def draw_iuss_page(surface):
+    hf_buttons.clear()
+    surface.fill(TAC_BG)
+    width, height = surface.get_size()
+    small = cached_sys_font(TAC_FONT, 13)
+    mono = cached_sys_font(TAC_FONT, 15)
+    title = cached_sys_font(TAC_FONT, 20, True).render("SEABED SURVEILLANCE", True, TAC_TEXT)
+    surface.blit(title, (24, 50))
+    if player_is_submarine() or multiplayer_role == "JOIN":
+        text = "NOT AVAILABLE IN A SUBMARINE." if player_is_submarine() else "THE HOST RUNS THE ARRAYS. THEIR AREAS SHOW ON YOUR MAP."
+        surface.blit(mono.render(text, True, TAC_AMBER), (24, 92))
+        return
+
+    def button(x, y, w, label, action, lit=None):
+        rect = pygame.Rect(x, y, w, 30)
+        hf_draw_button(surface, rect, label, action)
+        if lit:
+            pygame.draw.rect(surface, lit, rect, 2)
+        return rect.right + 6
+
+    x = button(24, 84, 84, "IUSS ON" if iuss_enabled else "IUSS OFF", lambda: set_iuss(enabled=not iuss_enabled), TAC_GREEN if iuss_enabled else None)
+    x = surface.blit(small.render("STRENGTH", True, TAC_DIM), (x + 14, 92)).right + 8
+    for name in iuss.STRENGTHS:
+        x = button(x, 84, 74, name, lambda n=name: set_iuss(strength=n), TAC_BLUE if name == iuss_strength else None)
+    if not iuss_enabled:
+        text = "OFF"
+    elif iuss_pending:
+        text = f"REPORT COMING IN {max(0, iuss_pending[0]['due'] - time.time()) / 60:.0f} MIN"
+    else:
+        text = f"NEXT REPORT IN {max(0, (iuss_next_report or time.time() + IUSS_FIRST_REPORT_SECONDS) + IUSS_DELAY_SECONDS - time.time()) / 60:.0f} MIN"
+    surface.blit(small.render(f"{text}   LAST {iuss_report_time or 'NONE'}", True, TAC_DIM), (x + 14, 92))
+
+    selected = min(iuss_selected, len(iuss_arrays) - 1)
+    for index, item in enumerate(iuss_arrays):
+        row = pygame.Rect(24, 126 + index * 26, width - 48, 26)
+        if index == selected:
+            pygame.draw.rect(surface, (36, 56, 78), row)
+        subs = sum(track["kind"] == "SUBMARINE" for track in item["reported"])
+        about = f"{abs(item['place'][0]):.1f}{'N' if item['place'][0] >= 0 else 'S'} {abs(item['place'][1]):.1f}{'E' if item['place'][1] >= 0 else 'W'}   {item['depth']:,.0f} M"
+        surface.blit(mono.render(item["name"], True, TAC_TEXT), (row.x + 10, row.y + 5))
+        surface.blit(small.render(about, True, TAC_DIM), (row.x + 150, row.y + 6))
+        surface.blit(small.render(f"{len(item['reported'])} HEARD", True, TAC_DIM), (row.x + 390, row.y + 6))
+        if subs:
+            surface.blit(small.render(f"{subs} POSSUB", True, POSSUB_YELLOW), (row.x + 500, row.y + 6))
+        hf_buttons.append((row.move(LEFT_PANEL_WIDTH, 0), lambda i=index: globals().update(iuss_selected=i)))
+    array = iuss_arrays[selected]
+
+    top = 126 + 26 * len(iuss_arrays) + 12
+    plot = pygame.Rect(24, top, width - 48, max(160, height - TAC_STATUS_H - top - 220))
+    key = (array["name"], array["count"], plot.size)
+    if iuss_plot_cache["key"] != key:
+        rows = np.repeat(array["gram"][-max(1, plot.height // 3):], 3, axis=0)[-plot.height:]
+        iuss_plot_cache.update(key=key, surface=history_picture(rows, 0.0, float(rows.shape[1]), plot.size))
+    surface.blit(iuss_plot_cache["surface"], plot)
+    pygame.draw.rect(surface, TAC_LINE, plot, 1)
+    span = iuss.HIGH_HZ - iuss.LOW_HZ
+    for hz in range(100, iuss.HIGH_HZ + 1, 100):
+        tick = plot.x + plot.width * (hz - iuss.LOW_HZ) / span
+        pygame.draw.line(surface, TAC_LINE, (tick, plot.bottom), (tick, plot.bottom + 4))
+        label = small.render(f"{hz} Hz", True, TAC_DIM)
+        surface.blit(label, (min(tick - label.get_width() / 2, plot.right - label.get_width()), plot.bottom + 5))
+
+    y = plot.bottom + 30
+    columns = (("BEARING", 24), ("SOUNDS LIKE", 130), ("LINES", 300))
+    for label, column_x in columns:
+        surface.blit(small.render(label, True, TAC_DIM), (column_x, y))
+    if not array["reported"]:
+        surface.blit(mono.render("Nothing reported yet." if iuss_report_time else "Waiting for the first report.", True, TAC_DIM), (24, y + 20))
+    for index, track in enumerate(array["reported"][:7]):
+        colour = POSSUB_YELLOW if track["kind"] == "SUBMARINE" else TAC_TEXT
+        lines = "  ".join(f"{hz:.0f}" for hz in track["lines"][:9]) + " Hz"
+        for text, (_, column_x) in zip((f"{track['bearing'] % 360:03.0f}", track["like"] or track["kind"], lines), columns):
+            surface.blit(mono.render(text, True, colour), (column_x, y + 20 + index * 21))
+    if len(array["reported"]) > 7:
+        surface.blit(small.render(f"+{len(array['reported']) - 7} MORE", True, TAC_DIM), (width - 100, y))
+
+
+load_iuss(config.get("iuss") if isinstance(config, dict) else None)
+
 TOP_BAR_BUTTONS = (
     (radar_orientation_button, 88), (radar_range_button, 72),
     (map_mode_button, 54), (radar_mode_button, 64),
-    (hf_receivers_button, 112), (hf_decrypt_mode_button, 100), (hf_orders_mode_button, 68), (vlf_mode_button, 84), (dipper_mode_button, 66),
+    (hf_receivers_button, 112), (hf_decrypt_mode_button, 100), (hf_orders_mode_button, 68), (vlf_mode_button, 84), (dipper_mode_button, 66), (iuss_mode_button, 48),
     (bearing_lines_button, 88), (ship_inject_button, 124), (settings_button, 48),
 )
 TOP_BAR_CLOCK_W = 112
@@ -22051,6 +22336,8 @@ while running:
                 open_hf_tab("DOWNLINK")
             if event.ui_element == dipper_mode_button:
                 open_hf_tab("DIPPER")
+            if event.ui_element == iuss_mode_button:
+                open_hf_tab("IUSS")
             if event.ui_element == hf_decrypt_button:
                 hf_run_decrypt()
             if event.ui_element == hf_clear_button:
@@ -22138,7 +22425,8 @@ while running:
                     "description": "vASW config",
                     "xplane": xplane,
                     "submarines": [],
-                    "possubs": possub_areas
+                    "possubs": possub_areas,
+                    "iuss": iuss_config()
                 }
                 if isinstance(config, dict) and "aishub" in config:
                     saved_config["aishub"] = config["aishub"]
@@ -22238,6 +22526,7 @@ while running:
                     simulator_button.set_text("X-Plane" if xplane == 1 else "MSFS")
 
                 possub_areas[:] = possub.load(config.get("possubs"))
+                load_iuss(config.get("iuss"))
                 changed_possubs()
                 clear_website_subs()
                 contacts.clear()  # clear old contacts
@@ -23147,6 +23436,7 @@ while running:
                 continue
             spectrogram_ui.update()
     update_dipper_page_history()
+    update_iuss()
     update_spectrogram_listener()
     #draw_contact_menu()
     if display_mode == "MAP":
@@ -23176,6 +23466,8 @@ while running:
             draw_downlink(map_surf)
         elif display_mode == "DIPPER":
             draw_dipper_page(map_surf)
+        elif display_mode == "IUSS":
+            draw_iuss_page(map_surf)
         else:
             draw_map_background(map_surf)
         if display_mode not in HF_MODES:

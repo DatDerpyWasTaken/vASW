@@ -1,4 +1,4 @@
-"""IUSS: fixed hydrophone arrays on the seabed.
+"""IUSS: hydrophone arrays on the seabed, towed by ships (SURTASS) and laid for a while (DSS).
 
 Each look builds the sound at every hydrophone, finds the steady lines in it and
 measures where each one comes from. Reports are made only from what was measured:
@@ -57,14 +57,32 @@ _directions = np.column_stack((np.sin(np.radians(SEARCH_DEG)), np.cos(np.radians
 SEARCH_DELAYS = (_directions @ PLACES.T / SOUND_MPS).astype(np.float32)
 
 
+# A towed array is one straight line, so it can't tell left from right.
+TOW_GAIN_DB = 25.0
+TOW_LENGTH_M = 400.0
+TOW_BLIND_DEG = 12.0  # nothing is measured well along the line itself
+TOW_PLACES = np.sort(np.random.default_rng(11).uniform(0.0, TOW_LENGTH_M, HYDROPHONES))
+SIDE_DEG = np.arange(0.0, 180.25, 0.25)
+SIDE_DELAYS = (np.cos(np.radians(SIDE_DEG))[:, None] * TOW_PLACES / SOUND_MPS).astype(np.float32)
+# A DSS array is smaller, and can ping.
+DSS_GAIN_DB = 19.0
+PING_HZ = 400.0
+PING_DB = 104.0  # a game value
+PING_ECHO_DB = 15.0
+PING_CELL_NM = 0.5
+PING_RANGE_NM = 40.0  # how long it waits for echoes
+PINGS = 8  # added up for each look
+
+
 def wander(source, array_name, now):
     """Slowly changing bearing error on one path."""
     phase = (hash((source, array_name)) % 1000) / 1000.0
     return WANDER_DEG * math.sqrt(2.0) * math.sin(2 * math.pi * (now / 1800.0 + phase))
 
 
-def look(arrivals, rng):
+def look(arrivals, rng, heading=None):
     """arrivals: (Hz, bearing, dB over the noise in one hydrophone).
+    heading: for a towed array, which gets the angle off its bow instead of a bearing.
     Returns (power in each hertz, [(Hz, bearing, dB)] measured from the sound)."""
     bins = HIGH_HZ - LOW_HZ + 1
     sound = (rng.standard_normal((bins, HYDROPHONES, SNAPSHOTS), dtype=np.float32) +
@@ -74,7 +92,10 @@ def look(arrivals, rng):
         if not 0 <= index < bins or snr_db < -40.0:
             continue
         angle = math.radians(bearing)
-        delays = (PLACES @ np.array((math.sin(angle), math.cos(angle)))) / SOUND_MPS
+        if heading is None:
+            delays = (PLACES @ np.array((math.sin(angle), math.cos(angle)))) / SOUND_MPS
+        else:
+            delays = TOW_PLACES * math.cos(angle - math.radians(heading)) / SOUND_MPS
         phases = np.exp(2j * np.pi * rng.random(SNAPSHOTS))
         sound[index] += 10 ** (snr_db / 20) * np.outer(np.exp(2j * np.pi * hz * delays), phases).astype(np.complex64)
     power = np.mean(np.abs(sound) ** 2, axis=(1, 2))
@@ -82,14 +103,97 @@ def look(arrivals, rng):
     lines = []
     for index in np.nonzero(power > limit)[0]:
         hz = int(index) + LOW_HZ
-        beams = np.exp(np.complex64(-2j * math.pi * hz) * SEARCH_DELAYS) @ sound[index]
+        search, degrees = (SEARCH_DELAYS, SEARCH_DEG) if heading is None else (SIDE_DELAYS, SIDE_DEG)
+        beams = np.exp(np.complex64(-2j * math.pi * hz) * search) @ sound[index]
         best = int(np.argmax(np.sum(np.abs(beams) ** 2, axis=1)))
-        lines.append((hz, float(SEARCH_DEG[best]), 10 * math.log10(max(1e-3, float(power[index]) - 1.0))))
+        lines.append((hz, float(degrees[best]), 10 * math.log10(max(1e-3, float(power[index]) - 1.0))))
     return power, lines
 
 
 def turn_between(a, b):
     return (a - b + 180.0) % 360.0 - 180.0
+
+
+def both_sides(lines, heading):
+    """A towed array's lines as bearings: each could be on either side."""
+    out = []
+    for hz, side, level in lines:
+        if TOW_BLIND_DEG <= side <= 180.0 - TOW_BLIND_DEG:
+            out += [(hz, (heading + side) % 360.0, level), (hz, (heading - side) % 360.0, level)]
+    return out
+
+
+def tow_tracks(before, looks):
+    """Tracks from a towed array. before: what it heard on its last course.
+
+    The true bearing stays where it was when the ship turns, and the false one swings round.
+    """
+    found = tracks(looks)
+    old = steady_lines(before) if len(before) >= 5 else []
+
+    def stayed(track):
+        return any(abs(turn_between(track["bearing"], line["bearing"])) <= 8.0 and any(near(line["hz"], hz, SAME_LINE * 2) for hz in track["lines"]) for line in old)
+
+    sure = [track for track in found if stayed(track)]
+    out = []
+    for track in found:
+        if track in sure:
+            out.append(dict(track, sure=True))
+        elif not any(shared_lines(track, other) for other in sure):
+            out.append(dict(track, sure=False))
+    return out
+
+
+def shared_lines(one, two):
+    return any(near(a, b, SAME_LINE) for a in one["lines"] for b in two["lines"])
+
+
+def ping(echoes, rng):
+    """echoes: (NM, bearing, dB over the noise in one hydrophone). Returns [(NM, bearing, dB)] measured from the sound."""
+    cells = int(PING_RANGE_NM / PING_CELL_NM)
+    shape = (cells, HYDROPHONES, PINGS)
+    sound = (rng.standard_normal(shape, dtype=np.float32) + 1j * rng.standard_normal(shape, dtype=np.float32)) * np.float32(math.sqrt(0.5))
+    for distance, bearing, snr_db in echoes:
+        index = int(distance / PING_CELL_NM)
+        if not 0 <= index < cells or snr_db < -40.0:
+            continue
+        angle = math.radians(bearing)
+        delays = (PLACES @ np.array((math.sin(angle), math.cos(angle)))) / SOUND_MPS
+        phases = np.exp(2j * np.pi * rng.random(PINGS))
+        sound[index] += 10 ** (snr_db / 20) * np.outer(np.exp(2j * np.pi * PING_HZ * delays), phases).astype(np.complex64)
+    power = np.mean(np.abs(sound) ** 2, axis=(1, 2))
+    found = []
+    for index in np.nonzero(power > 1.0 + DETECT_SIGMA / math.sqrt(HYDROPHONES * PINGS))[0]:
+        beams = np.exp(np.complex64(-2j * math.pi * PING_HZ) * SEARCH_DELAYS) @ sound[index]
+        best = int(np.argmax(np.sum(np.abs(beams) ** 2, axis=1)))
+        found.append(((int(index) + 0.5) * PING_CELL_NM, float(SEARCH_DEG[best]), 10 * math.log10(max(1e-3, float(power[index]) - 1.0))))
+    return found
+
+
+def steady_echoes(pings, heard=()):
+    """Echoes that keep coming from about one place. Any from where a ship is heard are left out."""
+    groups = []
+    for echoes in pings:
+        for distance, bearing, level in echoes:
+            group = next((g for g in groups if abs(g["range"] - distance) <= 1.2 and abs(turn_between(bearing, g["bearing"])) <= 6.0), None)
+            if group is None:
+                groups.append({"range": distance, "bearing": bearing, "level": level, "count": 1})
+            else:  # follow it as it moves
+                group.update(range=group["range"] + 0.4 * (distance - group["range"]), bearing=(group["bearing"] + 0.4 * turn_between(bearing, group["bearing"])) % 360.0, count=group["count"] + 1)
+    out = []
+    for group in groups:
+        if group["count"] < max(3, 0.5 * len(pings)):
+            continue
+        same = [track for track in heard if abs(turn_between(track["bearing"], group["bearing"])) <= 5.0]
+        if any(track["kind"] == "SHIP" for track in same) and not any(track["like"] for track in same):
+            continue
+        out.append(dict(group, like=next((track["like"] for track in same if track["like"]), "UNKNOWN")))
+    return out
+
+
+def echo_area(place, distance, bearing):
+    """The box an echo gives: well known in range, less so in bearing."""
+    return [along(*place, bearing + side * BEARING_ERROR_DEG, max(0.5, distance + out)) for out, side in ((-1.0, -1), (1.0, -1), (1.0, 1), (-1.0, 1))]
 
 
 def steady_lines(looks, share=0.4):
@@ -263,14 +367,25 @@ def fixes(heard, is_sea=lambda lat, lon: True):
             middle, corners = result
             spread = max(distance_nm(middle, corner) for corner in corners)
             found.append({"middle": middle, "corners": corners, "spread": spread, "like": one["like"] or two["like"], "from": [i, j], "tracks": (id(one), id(two))})
-    found.sort(key=lambda item: item["spread"])
-    kept, used = [], set()
+    # A towed array gives two sides until its ship turns. Unless something settles it, both areas are kept.
+    unsure = {id(track): (i, track) for i, _, track in marked if not track.get("sure", True)}
+    found.sort(key=lambda item: (any(key in unsure for key in item["tracks"]), item["spread"]))
+    kept, used, settled = [], set(), set()
     for item in found:
+        doubtful = [key for key in item["tracks"] if key in unsure]
         near_kept = any(distance_nm(item["middle"], other["middle"]) <= item["spread"] + other["spread"] for other in kept)
-        if used.isdisjoint(item["tracks"]) and not near_kept:
+        if settled.isdisjoint(item["tracks"]) and used.isdisjoint(doubtful) and not near_kept:
             kept.append(item)
-        if near_kept or item in kept:
             used.update(item["tracks"])
+            if not doubtful:
+                settled.update(item["tracks"])
+        elif near_kept:
+            used.update(item["tracks"])
+            for key in doubtful:  # agreed with, so its other side is false
+                i, track = unsure[key]
+                both = {other for other, (j, twin) in unsure.items() if i == j and shared_lines(track, twin)}
+                used.update(both)
+                settled.update(both)
     return kept, [(i, track) for i, _, track in marked if track["like"] and id(track) not in used]
 
 

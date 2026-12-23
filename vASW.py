@@ -2422,7 +2422,7 @@ internal_contact_type_list = {
     "Surface-Ship": [
         "Destroyer", "Frigate", "Carrier", "Civilian", "Cruise", "Fishing", "Hospital", "Cutter",
         "Tanker", "Triton", "Adelaide", "Juan Carlos", "Arleigh Burke", "Independence",
-        "Ticonderoga", "Sinking Container Ship", "Sinking Sail Ship", "USV", "Unknown"
+        "Ticonderoga", "Sinking Container Ship", "Sinking Sail Ship", "USV", "Surveillance", "Unknown"
     ],
     "Air": ["Aircraft", "Helicopter", "Unknown"],
     "Land": ["Fixed Site", "Vehicle", "Unknown"],
@@ -5830,7 +5830,9 @@ class XBT:
             self.probe_max = max(10.0, min(self.probe_max, float(self.water_depth)))
         for d in range(0, int(self.probe_max) + 1, 2):
             self.curve.append((d, self.temp_at(d), self.speed_at(d)))
-        self.channel_axis = min((row for row in self.sound_profile if row[0] >= self.layer_band()[1]), key=lambda row: row[1])[0]
+        below = [row for row in self.sound_profile if row[0] >= self.layer_band()[1]]
+        # Where the layer goes down past the end of the profile, there is no channel under it.
+        self.channel_axis = min(below or self.sound_profile[-1:], key=lambda row: row[1])[0]
 
     def temp_at(self, depth_m):
         # Internal waves push the water up and down a few metres, which leaves small steps in the curve.
@@ -10865,7 +10867,7 @@ def update_submarine_reactions(dt_seconds):
                 nearest_torpedo = torpedo
 
         threatened_by_torpedo = nearest_torpedo is not None and nearest_torpedo_nm <= 2.5
-        threatened_by_dicass = active_dicass_close
+        threatened_by_dicass = active_dicass_close or dss_pinging_near(contact)
         disturbed_by_difar = nearest_passive_buoy_nm is not None and nearest_passive_buoy_nm <= 3.0
 
         if threatened_by_torpedo:
@@ -11142,6 +11144,14 @@ def military_surface_acoustic_profile(contact_class, speed):
         if speed >= 12:
             tones.append(scaled_tone(2600, 94, speed, 35, "Cavitation", 1, 6, frequency_speed_strength=0.4))
         return profile_name, tones
+    elif contact_class == "Surveillance":
+        # A SURTASS ship: diesel-electric and slow, built to be quiet round its own array.
+        profile_name = "Warship"
+        tones = [
+            scaled_tone(100, 92, speed, 10, "Machinery", 3, 6),
+            scaled_tone(205, 88, speed, 10, "Propeller", 3, 6),
+            scaled_tone(760, 78, speed, 10, "Generator", 1, 6)
+        ]
     else:
         profile_name = "Warship"
         tones = [
@@ -11570,6 +11580,8 @@ def apply_ship_source_filter():
                 continue
             if own_track is not None and contact.track_number == own_track:
                 continue  # the vessel the player is driving
+            if contact_tows_array(contact):
+                continue  # the website has no SURTASS ships
             delete_contact(contact, delete_rows=False)
             disposable = (
                 getattr(contact, "source", "") in ("Website", "HostCivilian", "AISHub")
@@ -20965,6 +20977,22 @@ IUSS_MESSAGE_SECONDS = 60.0
 IUSS_MAX_AREAS, IUSS_MAX_BEARINGS = 3, 2  # in one message
 IUSS_ROWS = 400
 IUSS_SAME_AREA_NM = 15.0
+# SURTASS: any Surface-Ship of class Surveillance tows an array. DSS: laid from the IUSS page.
+SURTASS_MOST = 4
+SURTASS_SPEED_KT = 3.0
+SURTASS_DEAF_KT = 8.0
+SURTASS_FLOW_DB_KT = 4.0  # water rushing past, for each knot over 4
+SURTASS_DEPTH_M = 200.0
+SURTASS_LEAST_SEA_M = 180.0
+SURTASS_LEG_SECONDS = 900.0
+SURTASS_TURN_DPS = 0.5
+SURTASS_SETTLE_SECONDS = 60.0  # for the cable to come straight again
+DSS_MOST = 3
+DSS_LEAST_SEA_M = 180.0
+DSS_LIFE_SECONDS = 8 * 3600.0
+DSS_ALARM_NM = 20.0
+DSS_PINGS_KEPT = 8
+iuss_steered = 0.0
 iuss_enabled = True
 iuss_arrays = []
 iuss_contacts = []  # what has been reported, so it keeps its number
@@ -20982,8 +21010,151 @@ iuss_plot_cache = {"key": None, "surface": None}
 def iuss_config():
     return {
         "enabled": iuss_enabled,
-        "arrays": [{"name": item["name"], "lat": item["place"][0], "lon": item["place"][1]} for item in iuss_arrays],
+        "arrays": [{"name": item["name"], "lat": item["place"][0], "lon": item["place"][1]} for item in iuss_arrays if item["kind"] == "FIXED"],
+        "dss": [
+            {"name": item["name"], "lat": item["place"][0], "lon": item["place"][1], "laid": item["laid"], "pinging": item["pinging"]}
+            for item in iuss_arrays if item["kind"] == "DSS"
+        ],
     }
+
+
+def new_iuss_array(name, place, kind="FIXED"):
+    """kind: FIXED on the seabed, TOWED by a ship (SURTASS), or DSS, laid for some hours."""
+    depth = sea_depth_at(*place) or 500.0
+    return {
+        "name": name, "place": place, "kind": kind, "sea": depth,
+        "depth": depth if kind == "FIXED" else min(SURTASS_DEPTH_M, 0.6 * depth),
+        "water": None, "looks": [], "count": 0, "tracks": [], "state": "", "before": [], "course": None, "steady_at": 0.0,
+        "pinging": False, "laid": time.time(), "pings": [], "echoes": [],
+        "gram": np.zeros((IUSS_ROWS, iuss.HIGH_HZ - iuss.LOW_HZ + 1), dtype=np.uint8),
+    }
+
+
+def contact_tows_array(contact):
+    return getattr(contact, "internal_type", "") == "Surface-Ship" and getattr(contact, "internal_class", "") == "Surveillance"
+
+
+def update_surveillance_ships(now):
+    """Give each surveillance ship its array, and steer those without a route slowly to and fro."""
+    global iuss_steered
+    passed, iuss_steered = min(1.0, now - iuss_steered), now
+    ships = [contact for contact in contacts if contact_tows_array(contact)][:SURTASS_MOST]
+    towed = [item for item in iuss_arrays if item["kind"] == "TOWED"]
+    for item in towed:
+        if not any(item["ship"] is contact for contact in ships):
+            iuss_arrays.remove(item)
+    own = selected_ownship_control_contact()
+    for contact in ships:
+        item = next((item for item in towed if item["ship"] is contact), None)
+        if item is None:
+            item = new_iuss_array(str(contact.name).upper()[:12], (float(contact.contact_lat), float(contact.contact_long)), "TOWED")
+            item["ship"] = contact
+            iuss_arrays.append(item)
+        if contact is own or getattr(contact, "route_active", False) or command_contact_shadow_following(contact):
+            continue
+        heading = float(getattr(contact, "bearing", 0) or 0)
+        if not hasattr(contact, "surtass_course"):
+            contact.surtass_course, contact.surtass_side, contact.surtass_turn_at = heading, 1, now + SURTASS_LEG_SECONDS
+        if now >= contact.surtass_turn_at:
+            contact.surtass_side, contact.surtass_turn_at = -contact.surtass_side, now + SURTASS_LEG_SECONDS
+        wanted = (contact.surtass_course + 35.0 * contact.surtass_side) % 360.0
+        contact.bearing = contact.commanded_heading = approach_bearing(heading, wanted, SURTASS_TURN_DPS * passed)
+        contact.speed = contact.commanded_speed = SURTASS_SPEED_KT
+
+
+def surtass_ready(array, now):
+    """Can a towed array listen? Its cable must be straight, slow and in deep water. Says why not."""
+    ship = array["ship"]
+    heading, speed = float(getattr(ship, "bearing", 0) or 0) % 360.0, float(getattr(ship, "speed", 0) or 0)
+    array["place"] = (float(ship.contact_lat), float(ship.contact_long))
+    sea = sea_depth_at(*array["place"])
+    if sea is not None and sea < SURTASS_LEAST_SEA_M:
+        array["state"] = f"TOO SHALLOW, {sea:.0f} M"
+    elif speed > SURTASS_DEAF_KT:
+        array["state"] = f"TOO FAST, {speed:.0f} KT"
+    elif speed < 1.0:
+        array["state"] = "STOPPED, ARRAY SINKING"
+    else:
+        array["state"] = ""
+    if array["course"] is None or abs(iuss.turn_between(heading, array["course"])) > 4.0:
+        if array["course"] is not None and abs(iuss.turn_between(heading, array.get("leg", heading))) > 15.0:
+            if len(array["looks"]) >= 5:
+                array["before"] = array["looks"]
+            array["looks"], array["leg"] = [], heading
+        array["course"], array["steady_at"] = heading, now + SURTASS_SETTLE_SECONDS
+        array.setdefault("leg", heading)
+    if not array["state"] and now < array["steady_at"]:
+        array["state"] = "TURNING"
+    if array["state"]:
+        return False
+    if array["water"] is None or haversine(*array["place"], *array["water_at"]) > 20.0:
+        array["water"], array["water_at"] = None, array["place"]
+        array["sea"] = sea or 500.0
+        array["depth"] = min(SURTASS_DEPTH_M, 0.6 * array["sea"])
+    array["heading"], array["noise"] = heading, max(0.0, speed - 4.0) * SURTASS_FLOW_DB_KT
+    return True
+
+
+def lay_dss():
+    """Put a deployable array in the water here."""
+    if lat is None or long is None:
+        notify("No position to lay the array at.", "warn")
+        return
+    laid = [item for item in iuss_arrays if item["kind"] == "DSS"]
+    sea = sea_depth_at(float(lat), float(long))
+    if len(laid) >= DSS_MOST:
+        notify(f"Only {DSS_MOST} DSS arrays can be out at once. Remove one first.", "warn")
+    elif sea is not None and sea < DSS_LEAST_SEA_M:
+        notify(f"Too shallow for DSS: {sea:.0f} m. It needs {DSS_LEAST_SEA_M:.0f} m.", "warn")
+    else:
+        number = next(n for n in range(1, DSS_MOST + 1) if not any(item["name"] == f"DSS {n}" for item in laid))
+        iuss_arrays.append(new_iuss_array(f"DSS {number}", (float(lat), float(long)), "DSS"))
+        save_iuss_section()
+        notify(f"DSS {number} laid. It listens for {DSS_LIFE_SECONDS / 3600:.0f} hours.", "info")
+
+
+def remove_dss(array):
+    global iuss_selected
+    if array in iuss_arrays:
+        iuss_arrays.remove(array)
+        iuss_selected = 0
+        save_iuss_section()
+
+
+def toggle_dss_ping(array):
+    array["pinging"] = not array["pinging"]
+    array["pings"], array["echoes"] = [], []
+    save_iuss_section()
+
+
+def dss_pinging_near(contact):
+    """A submarine this close to a pinging array knows it is being looked for."""
+    return iuss_enabled and any(
+        item["pinging"] and haversine(*item["place"], contact.contact_lat, contact.contact_long) <= DSS_ALARM_NM
+        for item in iuss_arrays if item["kind"] == "DSS"
+    )
+
+
+def dss_echoes(array, sources, now):
+    """What a ping brings back: (NM, bearing, dB over the noise)."""
+    found = []
+    noise = difar_background_noise_db(iuss.PING_HZ, array["place"])
+    for source in sources:
+        distance = haversine(*array["place"], source.contact_lat, source.contact_long)
+        if distance > iuss.PING_RANGE_NM or not source.solid:
+            continue
+        path = seabed_path(source.contact_lat, source.contact_long, *array["place"])
+        if path and path["land"]:
+            continue
+        one_way = difar_received_db(0.0, distance, iuss.PING_HZ, source.depth, array["depth"], path, array["water"])
+        bearing = haversine_bearing(*array["place"], source.contact_lat, source.contact_long) + iuss.wander(source.key, array["name"], now)
+        found.append((distance, bearing, iuss.PING_DB + iuss.PING_ECHO_DB + 2 * one_way + iuss.DSS_GAIN_DB - noise))
+    return found
+
+
+def save_iuss_section():
+    if isinstance(config, dict):
+        config["iuss"] = iuss_config()  # SAVE and crash recovery keep it
 
 
 def load_iuss(section):
@@ -20991,11 +21162,14 @@ def load_iuss(section):
     global iuss_enabled, iuss_next_report, iuss_selected, iuss_next_array
     section = section if isinstance(section, dict) else {}
     iuss_enabled = bool(section.get("enabled", True))
-    iuss_arrays[:] = [{
-        "name": name, "place": (lat_value, lon_value), "depth": sea_depth_at(lat_value, lon_value) or 500.0,
-        "water": None, "looks": [], "count": 0, "tracks": [],
-        "gram": np.zeros((IUSS_ROWS, iuss.HIGH_HZ - iuss.LOW_HZ + 1), dtype=np.uint8),
-    } for name, lat_value, lon_value in iuss.load_arrays(section.get("arrays"))]
+    iuss_arrays[:] = [new_iuss_array(name, (lat_value, lon_value)) for name, lat_value, lon_value in iuss.load_arrays(section.get("arrays"))]
+    for item in (section.get("dss") if isinstance(section.get("dss"), list) else [])[:DSS_MOST]:
+        try:
+            array = new_iuss_array(str(item["name"])[:12], (float(item["lat"]), float(item["lon"])), "DSS")
+            array.update(laid=float(item["laid"]), pinging=bool(item.get("pinging")))
+            iuss_arrays.append(array)
+        except (KeyError, TypeError, ValueError):
+            continue
     iuss_contacts.clear()
     iuss_pending.clear()
     iuss_next_report, iuss_selected, iuss_next_array = None, 0, 0
@@ -21006,8 +21180,7 @@ def set_iuss(enabled):
     iuss_enabled = enabled
     if not enabled:
         iuss_pending.clear()
-    if isinstance(config, dict):
-        config["iuss"] = iuss_config()  # SAVE and crash recovery keep it
+    save_iuss_section()
 
 
 def iuss_sources():
@@ -21015,7 +21188,7 @@ def iuss_sources():
     return [types.SimpleNamespace(
         key=id(contact), contact_lat=float(contact.contact_lat), contact_long=float(contact.contact_long),
         speed=float(getattr(contact, "speed", 0) or 0), bearing=float(getattr(contact, "bearing", 0) or 0),
-        depth=float(getattr(contact, "depth", 0) or 0),
+        depth=float(getattr(contact, "depth", 0) or 0), solid=contact_is_submarine(contact) or getattr(contact, "internal_type", "") == "Surface-Ship",
         # A whale only calls part of the time.
         tones=[(tone.freq, tone.db - (12.0 if isinstance(tone, WhaleCallTone) else 0.0), tone.harmonics, tone.harmonic_drop) for tone in contact.tones]
     ) for contact in contacts if getattr(contact, "tones", None) and not is_dicass_ping_contact(contact)]
@@ -21025,12 +21198,15 @@ def iuss_arrivals(array, sources, now):
     """The sound reaching one array: (Hz, bearing, dB over the noise)."""
     place = array["place"]
     if array["water"] is None:  # its own, not the player's
-        array["water"] = XBT(*place, array["depth"], label="IUSS")
-        array["water"].update()
+        water = XBT(*place, array["sea"], label="IUSS")
+        water.update()
+        array["water"] = water
+    gain = {"FIXED": iuss.GAIN_DB, "TOWED": iuss.TOW_GAIN_DB - array.get("noise", 0.0), "DSS": iuss.DSS_GAIN_DB}[array["kind"]]
+    ship = id(array["ship"]) if array["kind"] == "TOWED" else None  # its own noise is taken out
     found = []
     for source in sources:
         distance = haversine(*place, source.contact_lat, source.contact_long)
-        if distance > iuss.MAX_RANGE_NM:
+        if distance > iuss.MAX_RANGE_NM or source.key == ship:
             continue
         path = seabed_path(source.contact_lat, source.contact_long, *place)
         if path and path["land"]:
@@ -21039,7 +21215,7 @@ def iuss_arrivals(array, sources, now):
         for freq, db, harmonics, drop in source.tones:
             if freq > iuss.HIGH_HZ:
                 continue
-            level = iuss.GAIN_DB + difar_received_db(db, distance, freq, source.depth, array["depth"], path, array["water"]) - difar_background_noise_db(freq, place)
+            level = gain + difar_received_db(db, distance, freq, source.depth, array["depth"], path, array["water"]) - difar_background_noise_db(freq, place)
             heard = doppler_shifted_frequency(freq, source, *place)
             found.extend((heard * n, bearing, level - drop * (n - 1)) for n in range(1, harmonics + 1) if heard * n <= iuss.HIGH_HZ)
     return found
@@ -21048,9 +21224,20 @@ def iuss_arrivals(array, sources, now):
 def run_iuss_look(array, sources):
     """One array listens once. Runs in its own thread."""
     try:
-        power, lines = iuss.look(iuss_arrivals(array, sources, time.time()), iuss_random)
+        now = time.time()
+        heading = None
+        if array["kind"] == "TOWED":
+            if not surtass_ready(array, now):
+                return
+            heading = array["heading"]
+        power, lines = iuss.look(iuss_arrivals(array, sources, now), iuss_random, heading)
+        if heading is not None:
+            lines = iuss.both_sides(lines, heading)
         array["looks"] = (array["looks"] + [lines])[-IUSS_LOOKS:]
-        array["tracks"] = iuss.tracks(array["looks"])
+        array["tracks"] = iuss.tracks(array["looks"]) if heading is None else iuss.tow_tracks(array["before"], array["looks"])
+        if array["pinging"]:
+            array["pings"] = (array["pings"] + [iuss.ping(dss_echoes(array, sources, now), iuss_random)])[-DSS_PINGS_KEPT:]
+            array["echoes"] = iuss.steady_echoes(array["pings"], array["tracks"])
         row = np.clip((10.0 * np.log10(power) - 0.1) * 110.0, 1, 255)
         array["gram"] = np.vstack((array["gram"][1:], row[None].astype(np.uint8)))
         array["count"] += 1
@@ -21074,8 +21261,20 @@ def iuss_number(like, now, same, **found):
 def make_iuss_report(now):
     """Write down what the arrays have measured. Nothing is sent if that is nothing."""
     iuss_contacts[:] = [item for item in iuss_contacts if now - item["time"] < IUSS_CONTACT_LIFE_SECONDS]
-    heard = [(array["place"], list(array["tracks"])) for array in iuss_arrays]
+    arrays = list(iuss_arrays)
+    heard = [(array["place"], list(array["tracks"])) for array in arrays]
     fixes, alone = iuss.fixes(heard, lambda a, b: sea_depth_at(a, b) != 0.0)
+    # An echo gives a far smaller area than two bearings do, so it goes first.
+    echoes = [
+        (array, echo, iuss.along(*array["place"], echo["bearing"], echo["range"]))
+        for array in arrays for echo in sorted(array["echoes"], key=lambda item: -item["level"])[:IUSS_MAX_AREAS]
+    ]
+    echoed = lambda fix: next((item for item in echoes if iuss.distance_nm(item[2], fix["middle"]) <= fix["spread"] + 2.0), None)
+    for fix in fixes:
+        item = echoed(fix)
+        if item is not None and item[1]["like"] == "UNKNOWN":
+            item[1]["like"] = fix["like"]
+    fixes = [fix for fix in fixes if echoed(fix) is None]
     found = []
     for fix in fixes[:IUSS_MAX_AREAS]:
         label = iuss_number(
@@ -21083,14 +21282,23 @@ def make_iuss_report(now):
             middle=fix["middle"]
         )
         found.append({
-            "label": label, "like": fix["like"], "arrays": [iuss_arrays[i]["name"] for i in fix["from"]],
+            "label": label, "like": fix["like"], "arrays": [arrays[i]["name"] for i in fix["from"]],
             "bearing": None, "points": fix["corners"],
         })
-    for index, track in sorted(alone, key=lambda item: -item[1]["level"])[:IUSS_MAX_BEARINGS]:
-        array, bearing = iuss_arrays[index], track["bearing"]
+    for array, echo, middle in echoes:
         label = iuss_number(
-            track["like"], now, lambda item: item.get("array") == index and abs(iuss.turn_between(item["bearing"], bearing)) <= 10.0,
-            array=index, bearing=bearing
+            echo["like"], now, lambda item: "middle" in item and iuss.distance_nm(item["middle"], middle) <= IUSS_SAME_AREA_NM, middle=middle
+        )
+        found.append({
+            "label": label, "like": echo["like"], "arrays": [f"{array['name']} ACTIVE"],
+            "bearing": echo["bearing"], "points": iuss.echo_area(array["place"], echo["range"], echo["bearing"]),
+        })
+        alone = [(i, track) for i, track in alone if not (arrays[i] is array and abs(iuss.turn_between(track["bearing"], echo["bearing"])) <= 5.0)]
+    for index, track in sorted(alone, key=lambda item: -item[1]["level"])[:IUSS_MAX_BEARINGS]:
+        array, bearing = arrays[index], track["bearing"]
+        label = iuss_number(
+            track["like"], now, lambda item: item.get("array") == array["name"] and abs(iuss.turn_between(item["bearing"], bearing)) <= 10.0,
+            array=array["name"], bearing=bearing
         )
         found.append({
             "label": label, "like": track["like"], "arrays": [array["name"]],
@@ -21117,6 +21325,10 @@ def update_iuss():
     if not iuss_enabled or multiplayer_role == "JOIN" or (in_menu and not multiplayer_is_host_role()):
         return
     now = time.time()
+    update_surveillance_ships(now)
+    for array in [item for item in iuss_arrays if item["kind"] == "DSS" and now - item["laid"] > DSS_LIFE_SECONDS]:
+        notify(f"{array['name']} has run out of battery.", "info")
+        remove_dss(array)
     if iuss_next_report is None:
         iuss_next_report = now + IUSS_FIRST_REPORT_SECONDS
     if now >= iuss_next_look and (iuss_job is None or not iuss_job.is_alive()):
@@ -21157,7 +21369,7 @@ def draw_iuss_page(surface):
     width, height = surface.get_size()
     small = cached_sys_font(TAC_FONT, 13)
     mono = cached_sys_font(TAC_FONT, 15)
-    title = cached_sys_font(TAC_FONT, 20, True).render("SEABED SURVEILLANCE", True, TAC_TEXT)
+    title = cached_sys_font(TAC_FONT, 20, True).render("UNDERSEA SURVEILLANCE", True, TAC_TEXT)
     surface.blit(title, (24, 50))
     if player_is_submarine():
         surface.blit(mono.render("NOT AVAILABLE IN A SUBMARINE.", True, TAC_AMBER), (24, 92))
@@ -21172,6 +21384,7 @@ def draw_iuss_page(surface):
     if iuss_enabled:
         pygame.draw.rect(surface, TAC_GREEN, rect, 2)
         surface.blit(small.render(f"REPORTS ON HF, {IUSS_FREQUENCY_KHZ:.1f} kHz, ABOUT EVERY {IUSS_REPORT_SECONDS / 60:.0f} MINUTES IF ANYTHING IS HEARD", True, TAC_DIM), (124, 92))
+        hf_draw_button(surface, pygame.Rect(width - 24 - 110, 84, 110, 30), "LAY DSS HERE", lay_dss)
 
     selected = min(iuss_selected, len(iuss_arrays) - 1)
     for index, item in enumerate(iuss_arrays):
@@ -21181,6 +21394,16 @@ def draw_iuss_page(surface):
         about = f"{abs(item['place'][0]):.1f}{'N' if item['place'][0] >= 0 else 'S'} {abs(item['place'][1]):.1f}{'E' if item['place'][1] >= 0 else 'W'}   {item['depth']:,.0f} M"
         surface.blit(mono.render(item["name"], True, TAC_TEXT), (row.x + 10, row.y + 5))
         surface.blit(small.render(about, True, TAC_DIM), (row.x + 150, row.y + 6))
+        if item["kind"] == "TOWED":
+            about = f"SURTASS   {'COURSE %03.0f' % (float(item['ship'].bearing) % 360)}   {item['state'] or 'LISTENING'}"
+        elif item["kind"] == "DSS":
+            left = max(0, DSS_LIFE_SECONDS - (time.time() - item["laid"]))
+            about = f"{left // 3600:.0f} H {left % 3600 // 60:02.0f} M LEFT   {'PINGING, %d ECHOES' % len(item['echoes']) if item['pinging'] else 'LISTENING'}"
+            hf_draw_button(surface, pygame.Rect(row.right - 158, row.y + 2, 76, 22), "PING OFF" if item["pinging"] else "PING", lambda a=item: toggle_dss_ping(a))
+            hf_draw_button(surface, pygame.Rect(row.right - 78, row.y + 2, 76, 22), "REMOVE", lambda a=item: remove_dss(a))
+        else:
+            about = ""
+        surface.blit(small.render(about, True, TAC_AMBER if item["state"] else TAC_DIM), (row.x + 380, row.y + 6))
         hf_buttons.append((row.move(LEFT_PANEL_WIDTH, 0), lambda i=index: globals().update(iuss_selected=i)))
     array = iuss_arrays[selected]
 

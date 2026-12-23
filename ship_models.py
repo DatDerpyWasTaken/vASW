@@ -401,7 +401,7 @@ def built_in(kind):
     sizes = {
         "destroyer": (_warship, 152, 21), "arleigh burke": (_warship, 155, 20), "ticonderoga": (_warship, 173, 17),
         "frigate": (_warship, 133, 16), "triton": (_warship, 113, 14), "independence": (_warship, 128, 30),
-        "cutter": (_warship, 100, 14), "carrier": (_carrier, 270, 60), "adelaide": (_carrier, 230, 32), "juan carlos": (_carrier, 230, 32),
+        "cutter": (_warship, 100, 14), "surveillance": (_warship, 86, 24), "carrier": (_carrier, 270, 60), "adelaide": (_carrier, 230, 32), "juan carlos": (_carrier, 230, 32),
         "tanker": (_merchant, 230, 38), "cruise": (_liner, 290, 36), "hospital": (_liner, 270, 32), "ferry": (_liner, 170, 26),
         "fishing": (_small, 24, 7), "tug": (_small, 30, 10), "yacht": (_small, 15, 4.5), "sinking sail ship": (_small, 14, 4), "usv": (_small, 5.5, 1.4),
     }

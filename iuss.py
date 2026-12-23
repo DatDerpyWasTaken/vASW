@@ -412,7 +412,7 @@ def write_message(contacts, serial, heard_at, now):
             f"{number}. POSSUB {contact['label']}. ACOUSTIC SIGNATURE {contact['like']}.",
             f"HEARD AT {time_heard} BY {' AND '.join(contact['arrays'])}." +
             (f" BEARING {round(contact['bearing']) % 360:03d}." if contact["bearing"] is not None else ""),
-            f"AREA OF {len(contact['points'])} POINTS:",
+            "BETWEEN",
         ]
         places = [_position(*point) for point in contact["points"]]
         lines.append(" ".join(places))
@@ -421,16 +421,15 @@ def write_message(contacts, serial, heard_at, now):
 
 
 def read_message(text):
-    """The areas in a message, leaving out any that didn't come through whole."""
+    """The areas in a decrypted message."""
     areas = []
-    pattern = r"^\d+\. POSSUB (IUSS \d+)\. .*\nHEARD AT (\d{4}Z) .*\nAREA OF (\d+) POINTS:\n((?:\d{4}[NS] \d{5}[EW](?: |\n))+)"
-    for label, heard, count, places in re.findall(pattern, hf_comms.join_pages(text), re.MULTILINE):
+    pattern = r"^\d+\. POSSUB (IUSS \d+)\. .*\nHEARD AT (\d{4}Z) .*\nBETWEEN\n((?:\d{4}[NS] \d{5}[EW](?: |\n))+)"
+    for label, heard, places in re.findall(pattern, hf_comms.join_pages(text), re.MULTILINE):
         points = [
             ((int(a) + int(b) / 60) * (-1 if ns == "S" else 1), (int(c) + int(d) / 60) * (-1 if ew == "W" else 1))
             for a, b, ns, c, d, ew in re.findall(r"(\d\d)(\d\d)([NS]) (\d{3})(\d\d)([EW])", places)
         ]
-        if len(points) == int(count):
-            areas.append({"label": label, "time": heard, "points": points})
+        areas.append({"label": label, "time": heard, "points": points})
     return areas
 
 

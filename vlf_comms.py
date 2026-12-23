@@ -12,6 +12,7 @@ STATIONS = {
     "ANTHORN": {"lat": 54.9114, "lon": -3.2786, "vlfKhz": 19.6, "hfKhz": 5420.0, "callsign": "GQD"},
     "SKELTON": {"lat": 54.7319, "lon": -2.8831, "vlfKhz": 22.1, "hfKhz": 6835.0, "callsign": "SKELTON"},
 }
+ROUTING = {"ANTHORN": "RNANTH", "SKELTON": "RNSKEL"}
 VLF_RANGE_NM = 3000.0
 UPLINK_SECONDS = 20.0
 BROADCAST_SECONDS = 30.0
@@ -158,7 +159,7 @@ def can_hear(depth_m, speed_kt, distance_nm, evading=False):
 def station_reply(station, serial, sub, lines, when=None):
     """What the ground station tells the aircraft on HF."""
     when = when or datetime.datetime.now(datetime.timezone.utc)
-    return hf_comms.clean_text("\n".join([
-        f"DE {station} RADIO", hf_comms.dtg(when), "BT",
-        f"YOUR REQUEST {serial}" + (f" FOR {sub}." if sub else "."), *lines, "BT", "NNNN",
-    ]))
+    text = [f"YOUR REQUEST {serial}" + (f" FOR {sub}." if sub else "."), *lines]
+    return hf_comms.clean_text(hf_comms.plaindress(
+        "VLF", int(serial) if str(serial).isdigit() else 0, "P", "RNAIRC", ROUTING[station], f"{station} RADIO", "ALL AIRCRAFT", text, when
+    ))

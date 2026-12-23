@@ -415,29 +415,16 @@ def write_message(contacts, serial, heard_at, now):
             f"AREA OF {len(contact['points'])} POINTS:",
         ]
         places = [_position(*point) for point in contact["points"]]
-        lines += ["  ".join(places[i:i + 2]) for i in range(0, len(places), 2)]
-    return hf_comms.clean_text("\n".join([
-        f"VZCZCIUS{100 + serial % 900:03d}",
-        "(FIGS)JJJJJSSSSS(LTRS)PP ALL AIRCRAFT",
-        f"DE IUSS {serial % 1000:03d} {hf_comms.dtg(now)}",
-        "ZNR UUUUU",
-        f"P {hf_comms.dtg(now)}",
-        "FM IUSS",
-        "TO ALL AIRCRAFT",
-        "BT",
-        "PRIORITY",
-        *lines,
-        f"ALLOW {DRIFT_KT:.0f} NM FOR EACH HOUR SINCE {time_heard}.",
-        "BT",
-        "NNNN",
-    ]).upper())
+        lines.append(" ".join(places))
+    lines.append(f"ALLOW {DRIFT_KT:.0f} NM FOR EACH HOUR SINCE {time_heard}.")
+    return hf_comms.clean_text(hf_comms.plaindress("SKA", serial, "P", "RNAIRC", "RNIUSS", "IUSS", "ALL AIRCRAFT", lines, now).upper())
 
 
 def read_message(text):
     """The areas in a message, leaving out any that didn't come through whole."""
     areas = []
-    pattern = r"^\d+\. POSSUB (IUSS \d+)\. .*\nHEARD AT (\d{4}Z) .*\nAREA OF (\d+) POINTS:\n((?:\d{4}[NS] \d{5}[EW](?:  |\n))+)"
-    for label, heard, count, places in re.findall(pattern, text, re.MULTILINE):
+    pattern = r"^\d+\. POSSUB (IUSS \d+)\. .*\nHEARD AT (\d{4}Z) .*\nAREA OF (\d+) POINTS:\n((?:\d{4}[NS] \d{5}[EW](?: |\n))+)"
+    for label, heard, count, places in re.findall(pattern, hf_comms.join_pages(text), re.MULTILINE):
         points = [
             ((int(a) + int(b) / 60) * (-1 if ns == "S" else 1), (int(c) + int(d) / 60) * (-1 if ew == "W" else 1))
             for a, b, ns, c, d, ew in re.findall(r"(\d\d)(\d\d)([NS]) (\d{3})(\d\d)([EW])", places)

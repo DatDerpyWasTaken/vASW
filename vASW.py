@@ -18549,8 +18549,8 @@ def hf_receive(transmission, age=None):
             return False  # already over
         if float(transmission["frequency"]) < HF_TUNE_LIMITS[0] and not player_is_submarine():
             return False  # no VLF aerial
-        plain = bool(transmission.get("plain"))
-        if plain and player_is_submarine():
+        from_iuss = bool(transmission.get("iuss"))
+        if from_iuss and player_is_submarine():
             return False  # IUSS doesn't tell submarines where they were heard
         position = current_player_lat_lon_for_mp()
         if position is None:
@@ -18568,7 +18568,7 @@ def hf_receive(transmission, age=None):
             "frequency": float(transmission["frequency"]),
             "signal": max(1, min(5, 5 - int(5 * distance / max_range))),
             "cipher": cipher,
-            "plain": plain,  # sent in clear, no key needed
+            "iuss": from_iuss,
             "own": transmission.get("origin") == MULTIPLAYER_ID,
             # Anything sent before we came into range was missed.
             "missed": hf_audio.characters_sent(len(cipher), elapsed, duration),
@@ -18584,7 +18584,7 @@ def hf_receive(transmission, age=None):
     if display_mode != "RECEIVERS":
         hf_unread += 1
     play_alert(hf_alert_sound)
-    if plain:
+    if from_iuss:
         notify(f"IUSS message on {float(transmission['frequency']):.1f} kHz. See RECEIVERS.", "warn")
         return True
     notify(f"{'VLF' if float(transmission['frequency']) < 300 else 'HF'} signal on {float(transmission['frequency']):.1f} kHz", "info")
@@ -19470,28 +19470,6 @@ def draw_hf_viewer(surface, rect):
     pygame.draw.rect(surface, TAC_LINE, rect, 1)
 
 
-def draw_plain_message(surface, message, top):
-    """A message in clear: its text in two columns, and a button to plot each area in it."""
-    width, height = surface.get_size()
-    text = hf_text(message)
-    hf_draw_button(surface, pygame.Rect(156, top, 80, 34), "COPY", lambda: hf_copy(text, "Message"))
-    areas = iuss.read_message(text)
-    x = 248
-    for area in areas:
-        rect = pygame.Rect(x, top, 122, 34)
-        hf_draw_button(surface, rect, f"PLOT {area['label']}", lambda a=area: plot_iuss_area(a))
-        pygame.draw.rect(surface, POSSUB_YELLOW, rect, 1)
-        x = rect.right + 8
-    if not areas:
-        note = "NO AREA RECEIVED YET" if hf_state_of(message)[1] == "RECEIVING" else "THE AREA WAS MISSED"
-        surface.blit(cached_sys_font(TAC_FONT, 13).render(note, True, TAC_DIM), (x, top + 10))
-    mono = cached_sys_font(TAC_FONT, 14)
-    column = (width - 48) // 2
-    fit = max(1, (height - TAC_STATUS_H - top - 56) // 18)
-    for index, line in enumerate(hf_wrap(text, mono, column - 16)[:2 * fit]):
-        surface.blit(mono.render(line, True, TAC_GREEN), (24 + column * (index // fit), top + 48 + 18 * (index % fit)))
-
-
 def draw_hf_receivers(surface):
     global hf_scroll
     hf_buttons.clear()
@@ -19550,7 +19528,7 @@ def draw_hf_receivers(surface):
         for text, column_x, text_colour in (
             (when.strftime("%d%H%MZ %b").upper(), 12, TAC_TEXT), (f"{item['frequency']:.1f} kHz", 150, TAC_TEXT),
             (f"{item['signal']}/5", 290, TAC_TEXT), (status, 380, colour), (str(len(groups)), 510, TAC_TEXT),
-            ("PLAINDRESS FROM IUSS" if item.get("plain") else " ".join(groups[:4]), 600, TAC_TEXT)
+            (" ".join(groups[:4]), 600, TAC_TEXT)
         ):
             surface.blit(mono.render(text, True, text_colour), (row.x + column_x, row.y + 8))
         hf_buttons.append((row.clip(list_rect).move(LEFT_PANEL_WIDTH, 0), lambda i=item["id"]: hf_select(i)))
@@ -19563,9 +19541,6 @@ def draw_hf_receivers(surface):
         surface.blit(label_font.render(hint, True, TAC_DIM), (24, detail_y))
         return
     hf_draw_button(surface, pygame.Rect(24, detail_y, 120, 34), "TUNE IN", lambda: hf_tune_to(message))
-    if message.get("plain"):
-        draw_plain_message(surface, message, detail_y)
-        return
     hf_draw_button(surface, pygame.Rect(156, detail_y, 190, 34), "SEND TO HF DECRYPT", lambda: hf_send_to_decrypt(message))
     hf_draw_button(surface, pygame.Rect(358, detail_y, 120, 34), "COPY", lambda: hf_copy(hf_text(message), "Message"))
     if message.get("own"):
@@ -19968,9 +19943,20 @@ def draw_hf_decrypt(surface):
         surface.blit(cached_sys_font(TAC_FONT, 13).render(hint, True, TAC_DIM), (box.x + 16, box.y + 14))
         return
     hf_draw_button(surface, pygame.Rect(width - 144, 432, 120, 28), "COPY", lambda: hf_copy(hf_output, "Plaindress message"))
-    if hf_orders.header(hf_output, "FM"):
+    areas = iuss.read_message(hf_output)
+    for index, area in enumerate(areas):
+        rect = pygame.Rect(190 + index * 122, 432, 118, 28)
+        hf_draw_button(surface, rect, f"PLOT {area['label']}", lambda a=area: plot_iuss_area(a))
+        pygame.draw.rect(surface, POSSUB_YELLOW, rect, 1)
+    if not areas and hf_orders.header(hf_output, "FM"):
         hf_draw_button(surface, pygame.Rect(width - 276, 432, 120, 28), "SEND ORDERS", order_reply)
     y = box.y + 14
+    if 14 + 24 * len(hf_wrap(hf_output, mono, box.width - 32)) > box.height - 10:  # too long: smaller, in two columns
+        mono = cached_sys_font("consolas,couriernew", 14)
+        column, fit = box.width // 2, max(1, (box.height - 24) // 18)
+        for index, line in enumerate(hf_wrap(hf_output, mono, column - 24)[:2 * fit]):
+            surface.blit(mono.render(line, True, TAC_GREEN), (box.x + 16 + column * (index // fit), y + 18 * (index % fit)))
+        return
     for line in hf_wrap(hf_output, mono, box.width - 32):
         if y > box.bottom - 24:
             break
@@ -20964,7 +20950,7 @@ def draw_dipper_page(surface):
 
 # --- IUSS: fixed arrays on the seabed ---
 # The host's arrays listen all the time. Now and then a report comes in, some
-# minutes late, as a plaindress HF message: a POSSUB area where two arrays agree,
+# minutes late, as an encrypted HF message: a POSSUB area where two arrays agree,
 # or a long thin one where a single array hears it. The player plots it from there.
 IUSS_LOOK_GAP_SECONDS = 3.0  # one array at a time
 IUSS_LOOKS = 12  # used for a report: about five minutes
@@ -20975,6 +20961,7 @@ IUSS_CONTACT_LIFE_SECONDS = 3600.0  # heard again within this: the same number
 IUSS_FREQUENCY_KHZ = 7520.0
 IUSS_MESSAGE_SECONDS = 60.0
 IUSS_MAX_AREAS, IUSS_MAX_BEARINGS = 3, 2  # in one message
+IUSS_MAX_CONTACTS = 5
 IUSS_ROWS = 400
 IUSS_SAME_AREA_NM = 15.0
 # SURTASS: any Surface-Ship of class Surveillance tows an array. DSS: laid from the IUSS page.
@@ -21305,18 +21292,19 @@ def make_iuss_report(now):
             "bearing": bearing, "points": iuss.wedge(array["place"], bearing),
         })
     if found:
+        found = found[:IUSS_MAX_CONTACTS]
         iuss_pending.append({"due": now + IUSS_DELAY_SECONDS, "time": now, "contacts": found})
 
 
 def send_iuss_report(report, now):
-    """Host: put a report on HF, in clear."""
+    """Host: put a report on HF, encrypted with the same key as the other messages."""
     global hf_serial
     hf_serial += 1
     utc = datetime.timezone.utc
     text = iuss.write_message(
         report["contacts"], hf_serial, datetime.datetime.fromtimestamp(report["time"], utc), datetime.datetime.fromtimestamp(now, utc)
     )
-    vlf_transmit("SKELTON", now, IUSS_MESSAGE_SECONDS, text, IUSS_FREQUENCY_KHZ, vlf_hf_range(), plain=True)
+    vlf_transmit("SKELTON", now, IUSS_MESSAGE_SECONDS, hf_comms.encrypt(text, hf_settings()["key"]), IUSS_FREQUENCY_KHZ, vlf_hf_range(), iuss=True)
 
 
 def update_iuss():
@@ -21349,7 +21337,7 @@ def draw_iuss_messages(surface, top):
     small = cached_sys_font(TAC_FONT, 13)
     mono = cached_sys_font(TAC_FONT, 15)
     surface.blit(small.render("RECEIVED MESSAGES", True, TAC_DIM), (24, top))
-    messages = [item for item in hf_received if item.get("plain")]
+    messages = [item for item in hf_received if item.get("iuss")]
     if not messages:
         surface.blit(mono.render("None yet.", True, TAC_DIM), (24, top + 24))
     width, height = surface.get_size()
@@ -21357,10 +21345,9 @@ def draw_iuss_messages(surface, top):
         y = top + 22 + index * 32
         when = datetime.datetime.fromtimestamp(item["start"], datetime.timezone.utc).strftime("%H%MZ")
         _, status, colour = hf_state_of(item)
-        labels = ", ".join(area["label"] for area in iuss.read_message(hf_text(item)))
-        for text, x, text_colour in ((when, 24, TAC_TEXT), (status, 100, colour), (labels, 230, POSSUB_YELLOW)):
+        for text, x, text_colour in ((when, 24, TAC_TEXT), (status, 100, colour), (" ".join(hf_text(item).split()[:6]), 230, TAC_TEXT)):
             surface.blit(mono.render(text, True, text_colour), (x, y + 6))
-        hf_draw_button(surface, pygame.Rect(width - 104, y, 80, 28), "READ", lambda i=item["id"]: (open_hf_tab("RECEIVERS"), hf_select(i)))
+        hf_draw_button(surface, pygame.Rect(width - 104, y, 80, 28), "DECRYPT", lambda i=item: hf_send_to_decrypt(i))
 
 
 def draw_iuss_page(surface):

@@ -7,8 +7,25 @@ import hashlib
 import math
 import re
 import secrets
+import textwrap
 
-DEFAULT_MESSAGE = """VZCZCSUB{SERIAL}
+DEFAULT_MESSAGE = """VZCZCRNS{SERIAL}     
+RR RNCOMCEN
+DE RNSUBC {NR} {FILED}
+ZNR UUUUU
+R {DTG}
+FM {SUB}
+TO RNCOMCEN
+BT
+UNCLAS
+ON PATROL.
+ALL SYSTEMS NORMAL.
+NEXT REPORT AS SCHEDULED.
+BT
+NNNN"""
+
+# The one before that, from before messages followed ACP 127(G).
+PREVIOUS_DEFAULT_MESSAGE = """VZCZCSUB{SERIAL}
 (FIGS)JJJJJSSSSS(LTRS)RR RNCOMCEN
 DE RNSUBC {NR} {FILED}
 ZNR UUUUU
@@ -144,6 +161,51 @@ def dtg(when):
     return when.strftime("%d%H%MZ %b %Y").upper()
 
 
+def filing_time(when):
+    return when.strftime("%d/%H%MZ")
+
+
+# Plaindress messages follow ACP 127(G), Tape Relay Procedures. The paragraph is given for each rule.
+LINE_LIMIT = 69  # 138.f
+PAGE_LINES = 20  # 208
+PAGE_BREAK = "\n" * 4  # 138.c
+
+
+def plaindress(station, serial, precedence, called, calling, sender, addressee, text, when):
+    """A complete plaindress message (paragraph 144 and Annex B).
+
+    station: three letters for format line 1. precedence: Z, O, P or R.
+    called, calling: routing indicators. text: lines, without the classification.
+    """
+    number = f"{serial % 1000:03d}"
+    bell = "(FIGS)JJJJJSSSSS(LTRS)" if precedence == "Z" else ""  # only for FLASH, 151.b
+    routing = [
+        f"VZCZC{station}{100 + serial % 900:03d}" + " " * 5,  # 1: transmission identification, 202
+        f"{bell}{precedence * 2} {called}",  # 2: precedence, doubled, and who is called
+        f"DE {calling} {number} {filing_time(when)}",  # 3: who calls, station serial number, filing time
+        "ZNR UUUUU",  # 4: security warning, 203.b
+    ]
+    body = [
+        f"{precedence} {dtg(when)}",  # 5
+        f"FM {sender}",  # 6
+        f"TO {addressee}",  # 7
+        "BT",  # 11
+        "UNCLAS",  # 12: the classification comes first
+    ]
+    for line in text:
+        body += textwrap.wrap(line, LINE_LIMIT, break_on_hyphens=False) or [""]
+    body.append("BT")  # 13
+    # Long messages go out in pages, each named after the first (208.c).
+    pages = ["\n".join(body[i:i + PAGE_LINES]) for i in range(0, len(body), PAGE_LINES)]
+    pages = [pages[0]] + [f"PAGE {n} {calling} {number} UNCLAS\n{page}" for n, page in enumerate(pages[1:], 2)]
+    return "\n".join([*routing, PAGE_BREAK.join(pages), "NNNN"])  # 16
+
+
+def join_pages(text):
+    """The message without its page breaks, for reading by the program."""
+    return re.sub(r"\n{4}PAGE \d+ [A-Z]+ \d{3} UNCLAS\n", "\n", text)
+
+
 def fill_message(template, sub_name, serial, when=None):
     """Fill {SUB}, {SERIAL}, {NR}, {DTG}, {FILED}, {TIME} and {TIME+minutes}."""
     when = when or datetime.datetime.now(datetime.timezone.utc)
@@ -152,7 +214,7 @@ def fill_message(template, sub_name, serial, when=None):
         "SERIAL": f"{100 + serial % 900:03d}",
         "NR": f"{serial % 1000:03d}",
         "DTG": dtg(when),
-        "FILED": dtg(when - datetime.timedelta(minutes=5)),
+        "FILED": filing_time(when),
     }
 
     def replace(match):
@@ -196,7 +258,7 @@ def _apply(target, data):
             str(m.get("text", "") if isinstance(m, dict) else m) for m in messages
         ]
         messages = [m for m in messages if m.strip()]
-        messages = [DEFAULT_MESSAGE if m.split() == OLD_DEFAULT_MESSAGE.split() else m for m in messages]
+        messages = [DEFAULT_MESSAGE if m.split() in (OLD_DEFAULT_MESSAGE.split(), PREVIOUS_DEFAULT_MESSAGE.split()) else m for m in messages]
         if messages:
             target["messages"] = messages
 

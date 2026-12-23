@@ -107,20 +107,7 @@ def build_message(sub, sender, precedence, lines, serial, when=None):
         raise ValueError("Enter who the message is from.")
     if not lines:
         raise ValueError("Add at least one order.")
-    return "\n".join([
-        f"VZCZCORD{100 + serial % 900:03d}",
-        f"(FIGS)JJJJJSSSSS(LTRS){letter}{letter} RNSUBC",
-        f"DE RNCOMCEN {serial % 1000:03d} {hf_comms.dtg(when - datetime.timedelta(minutes=5))}",
-        "ZNR UUUUU",
-        f"{letter} {hf_comms.dtg(when)}",
-        f"FM {sender}",
-        f"TO SUBMARINE {sub}",
-        "BT",
-        precedence,
-        *lines,
-        "BT",
-        "NNNN",
-    ])
+    return hf_comms.plaindress("ORD", serial, letter, "RNSUBC", "RNCOMCEN", sender, f"SUBMARINE {sub}", lines, when)
 
 
 def header(text, name):
@@ -130,6 +117,7 @@ def header(text, name):
 
 def parse_message(text, sub_name):
     """Orders for this submarine, or None if it is not an order addressed to it."""
+    text = hf_comms.join_pages(text)
     name = " ".join(re.sub(r"[^A-Z0-9 -]", " ", str(sub_name).upper()).split())[:32]
     if not text.startswith("VZCZCORD") or not name or header(text, "TO") != f"SUBMARINE {name}":
         return None
@@ -190,17 +178,4 @@ def build_reply(sub, orders, position, course, speed, depth, serial, when=None):
         lines.append(f"YOUR {orders['dtg']} RECEIVED. WILL COMPLY.")
     if orders.get("report"):
         lines += [f"POSITION {format_latlon(*position)}.", f"COURSE {course:03.0f} SPEED {speed:.0f} KNOTS DEPTH {depth:.0f} METRES."]
-    return hf_comms.clean_text("\n".join([
-        f"VZCZCSUB{100 + serial % 900:03d}",
-        "(FIGS)JJJJJSSSSS(LTRS)OO RNCOMCEN",
-        f"DE RNSUBC {serial % 1000:03d} {hf_comms.dtg(when)}",
-        "ZNR UUUUU",
-        f"O {hf_comms.dtg(when)}",
-        f"FM {str(sub).upper()}",
-        f"TO {orders['from']}",
-        "BT",
-        "IMMEDIATE",
-        *lines,
-        "BT",
-        "NNNN",
-    ]))
+    return hf_comms.clean_text(hf_comms.plaindress("RNS", serial, "O", "RNCOMCEN", "RNSUBC", str(sub).upper(), orders["from"], lines, when))

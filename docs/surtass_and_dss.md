@@ -1,6 +1,6 @@
 # SURTASS and DSS
 
-Both work with the seabed arrays on the **IUSS** page, and report the same way: a plaindress HF message with a **PLOT** button. What they report is measured from the sound reaching them.
+Both work with the seabed arrays on the **IUSS** page, and report the same way: an encrypted HF message to open in **HF DECRYPT**, with a **PLOT** button. What they report is measured from the sound reaching them.
 
 ## SURTASS
 

@@ -123,10 +123,11 @@ In PASSIVE a dipping sonar sends nothing and hears exactly what a DIFAR at the s
 
 Eight fixed arrays listen between 30 and 1000 Hz. Each one builds the sound at 40 hydrophones about every 25 seconds and measures the lines and bearings from it. It uses the same losses as the sonobuoys, with the water at the array. The arrays add 25 dB over one hydrophone. They look at the last 5 minutes every 10 minutes, and if anything sounds like a submarine they send a message 3 minutes later.
 
-- Messages go out in plaindress, not encrypted, on 7520.0 kHz from Skelton. They show in RECEIVERS and need no key. Submarines don't receive them.
+- Messages go out encrypted on 7520.0 kHz from Skelton, with the same key as the other HF messages. In RECEIVERS, press SEND TO HF DECRYPT and enter the key. Submarines don't receive them.
+- The decrypted message follows ACP 127(G), Tape Relay Procedures. Station and routing names are made up.
 - Two arrays agree: the message gives an area, 4 degrees either side of both bearings.
 - One array hears it: the message gives the bearing and a long thin area along it.
-- Press PLOT in RECEIVERS to draw the area on the map. A newer area for the same contact replaces the old one. The area doesn't grow by itself: allow 8 NM for each hour since it was heard.
+- Press PLOT in HF DECRYPT to draw the area on the map. A newer area for the same contact replaces the old one. The area doesn't grow by itself: allow 8 NM for each hour since it was heard.
 - Two lines that fit a submarine and not one ship are needed, so merchant traffic sometimes gives false reports.
 
 Set your own arrays (up to 8) in `config.json`:

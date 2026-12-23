@@ -18465,6 +18465,9 @@ def hf_receive(transmission, age=None):
             return False  # already over
         if float(transmission["frequency"]) < HF_TUNE_LIMITS[0] and not player_is_submarine():
             return False  # no VLF aerial
+        plain = bool(transmission.get("plain"))
+        if plain and player_is_submarine():
+            return False  # IUSS doesn't tell submarines where they were heard
         position = current_player_lat_lon_for_mp()
         if position is None:
             return False
@@ -18481,6 +18484,7 @@ def hf_receive(transmission, age=None):
             "frequency": float(transmission["frequency"]),
             "signal": max(1, min(5, 5 - int(5 * distance / max_range))),
             "cipher": cipher,
+            "plain": plain,  # sent in clear, no key needed
             "own": transmission.get("origin") == MULTIPLAYER_ID,
             # Anything sent before we came into range was missed.
             "missed": hf_audio.characters_sent(len(cipher), elapsed, duration),
@@ -18496,6 +18500,9 @@ def hf_receive(transmission, age=None):
     if display_mode != "RECEIVERS":
         hf_unread += 1
     play_alert(hf_alert_sound)
+    if plain:
+        notify(f"IUSS message on {float(transmission['frequency']):.1f} kHz. See RECEIVERS.", "warn")
+        return True
     notify(f"{'VLF' if float(transmission['frequency']) < 300 else 'HF'} signal on {float(transmission['frequency']):.1f} kHz", "info")
     return True
 
@@ -18515,7 +18522,7 @@ def hf_text(item):
     sent = hf_audio.characters_sent(len(item["cipher"]), hf_state_of(item)[0], item["duration"])
     text = item["cipher"][:sent]
     missed = min(item["missed"], sent)
-    return "".join(c if c == " " else "-" for c in text[:missed]) + text[missed:]
+    return "".join(c if c in " \n" else "-" for c in text[:missed]) + text[missed:]
 
 
 # --- Tuning and live audio ---
@@ -19379,6 +19386,28 @@ def draw_hf_viewer(surface, rect):
     pygame.draw.rect(surface, TAC_LINE, rect, 1)
 
 
+def draw_plain_message(surface, message, top):
+    """A message in clear: its text in two columns, and a button to plot each area in it."""
+    width, height = surface.get_size()
+    text = hf_text(message)
+    hf_draw_button(surface, pygame.Rect(156, top, 80, 34), "COPY", lambda: hf_copy(text, "Message"))
+    areas = iuss.read_message(text)
+    x = 248
+    for area in areas:
+        rect = pygame.Rect(x, top, 122, 34)
+        hf_draw_button(surface, rect, f"PLOT {area['label']}", lambda a=area: plot_iuss_area(a))
+        pygame.draw.rect(surface, POSSUB_YELLOW, rect, 1)
+        x = rect.right + 8
+    if not areas:
+        note = "NO AREA RECEIVED YET" if hf_state_of(message)[1] == "RECEIVING" else "THE AREA WAS MISSED"
+        surface.blit(cached_sys_font(TAC_FONT, 13).render(note, True, TAC_DIM), (x, top + 10))
+    mono = cached_sys_font(TAC_FONT, 14)
+    column = (width - 48) // 2
+    fit = max(1, (height - TAC_STATUS_H - top - 56) // 18)
+    for index, line in enumerate(hf_wrap(text, mono, column - 16)[:2 * fit]):
+        surface.blit(mono.render(line, True, TAC_GREEN), (24 + column * (index // fit), top + 48 + 18 * (index % fit)))
+
+
 def draw_hf_receivers(surface):
     global hf_scroll
     hf_buttons.clear()
@@ -19437,7 +19466,7 @@ def draw_hf_receivers(surface):
         for text, column_x, text_colour in (
             (when.strftime("%d%H%MZ %b").upper(), 12, TAC_TEXT), (f"{item['frequency']:.1f} kHz", 150, TAC_TEXT),
             (f"{item['signal']}/5", 290, TAC_TEXT), (status, 380, colour), (str(len(groups)), 510, TAC_TEXT),
-            (" ".join(groups[:4]), 600, TAC_TEXT)
+            ("PLAINDRESS FROM IUSS" if item.get("plain") else " ".join(groups[:4]), 600, TAC_TEXT)
         ):
             surface.blit(mono.render(text, True, text_colour), (row.x + column_x, row.y + 8))
         hf_buttons.append((row.clip(list_rect).move(LEFT_PANEL_WIDTH, 0), lambda i=item["id"]: hf_select(i)))
@@ -19450,6 +19479,9 @@ def draw_hf_receivers(surface):
         surface.blit(label_font.render(hint, True, TAC_DIM), (24, detail_y))
         return
     hf_draw_button(surface, pygame.Rect(24, detail_y, 120, 34), "TUNE IN", lambda: hf_tune_to(message))
+    if message.get("plain"):
+        draw_plain_message(surface, message, detail_y)
+        return
     hf_draw_button(surface, pygame.Rect(156, detail_y, 190, 34), "SEND TO HF DECRYPT", lambda: hf_send_to_decrypt(message))
     hf_draw_button(surface, pygame.Rect(358, detail_y, 120, 34), "COPY", lambda: hf_copy(hf_text(message), "Message"))
     if message.get("own"):
@@ -19905,7 +19937,7 @@ depth_labels_visible = True
 MAP_OPTIONS = (
     ("DANGER AREAS", "danger_areas_visible"), ("AREA NAMES", "danger_area_names_visible"),
     ("DEPTH LINES", "depth_lines_visible"), ("DEPTH NUMBERS", "depth_labels_visible"),
-    ("POSSUB AREAS", "possub_visible"), ("IUSS BEARINGS", "iuss_bearings_visible"),
+    ("POSSUB AREAS", "possub_visible"),
 )
 map_options_open = False
 searches_open = False
@@ -19949,7 +19981,7 @@ def draw_small_button(surface, rect, label, action, mouse, lit=False):
 
 
 def possub_shown_areas():
-    return possub_areas + iuss_shown_areas() + host_possubs() if possub_visible else []
+    return possub_areas + host_possubs() if possub_visible else []
 
 
 def host_possubs():
@@ -19965,7 +19997,7 @@ def changed_possubs():
 def possubs_for_state():
     """The newest areas, as many as leave room for the contacts in a network packet."""
     sent, points = [], 0
-    for area in reversed(possub_areas + iuss_areas):
+    for area in reversed(possub_areas):
         points += len(area["points"]) + 4
         if points > 400:
             break
@@ -20007,9 +20039,19 @@ def add_possub(text):
 
 
 def delete_possub(area):
-    for areas in (possub_areas, iuss_areas):
-        areas[:] = [item for item in areas if item is not area]
+    possub_areas[:] = [item for item in possub_areas if item is not area]
     changed_possubs()
+
+
+def plot_iuss_area(area):
+    """PLOT on an IUSS message: draw the area it gives, in place of an older one for the same contact."""
+    kept = [item for item in possub_areas if item["label"] != area["label"]]
+    if len(kept) >= 50:
+        notify("50 areas is the most there can be. Delete one first.", "warn")
+        return
+    possub_areas[:] = kept + [dict(area)]
+    changed_possubs()
+    show_possub(area)
 
 
 def show_possub(area):
@@ -20068,8 +20110,7 @@ def draw_possub_panel(surface, mouse):
     if not possub_open:
         return
     small = cached_sys_font(TAC_FONT, 13)
-    rows = [(area, True, "") for area in possub_areas] + [(area, True, "FROM IUSS") for area in iuss_shown_areas()]
-    rows += [(area, False, "FROM HOST") for area in host_possubs()]
+    rows = [(area, True) for area in possub_areas] + [(area, False) for area in host_possubs()]
     panel = pygame.Rect(0, button.bottom + 4, 500, 0)
     panel.right = map_options_button_rect().right
     fit = max(1, (canvas_height - TAC_STATUS_H - panel.y - 240) // POSSUB_ROW_H)
@@ -20096,11 +20137,11 @@ def draw_possub_panel(surface, mouse):
     text, colour = possub_message if possub_message[0] else ("54.2, -5.1   54.2N 5.1W   5412N 00506W", TAC_DIM)
     for index, line in enumerate(hf_wrap(text, small, entry.width)[:2]):
         surface.blit(small.render(line, True, colour), (entry.x, y + 32 + index * 14))
-    for index, (area, own, origin) in enumerate(rows[:fit]):
+    for index, (area, own) in enumerate(rows[:fit]):
         row = pygame.Rect(panel.x + 4, panel.y + 220 + index * POSSUB_ROW_H, panel.width - 8, POSSUB_ROW_H)
         pygame.draw.line(surface, TAC_BAR, (row.x + 8, row.y), (row.right - 8, row.y))
         surface.blit(cached_sys_font(TAC_FONT, 14, True).render(area["label"], True, POSSUB_YELLOW), (row.x + 8, row.y + 5))
-        about = f"{area['time']}   {len(area['points'])} POINTS   {possub.area_nm2(area['points']):,.0f} SQ NM   {origin}"
+        about = f"{area['time']}   {len(area['points'])} POINTS   {possub.area_nm2(area['points']):,.0f} SQ NM" + ("" if own else "   FROM HOST")
         surface.blit(small.render(about, True, TAC_DIM), (row.x + 8, row.y + 24))
         x = row.right - 60
         if own:
@@ -20136,15 +20177,6 @@ def draw_map_possubs(surface, zoom, half, centre):
                 pygame.draw.line(surface, POSSUB_YELLOW, *line, 2)
         middle = np.mean(corners, axis=0)
         draw_possub_label(surface, area, (max(50, min(width - 50, middle[0])), max(TAC_BAR_H + 50, min(height - 50, middle[1]))))
-    if not iuss_bearings_visible or not iuss_shown():
-        return
-    for place, track in iuss_lone_tracks:  # only one array hears it: somewhere along this line
-        world = np.array([latlong_to_pix(*iuss.along(*place, track["bearing"], reach)) for reach in range(0, 181, 20)])
-        points = ((world - centre) * zoom + half).tolist()
-        for start, end in zip(points, points[1:]):
-            line = surface.get_rect().inflate(8, 8).clipline(start, end)
-            if line:
-                draw_dotted_line(surface, POSSUB_YELLOW, *line, 1, 10, 8)
 
 
 def draw_radar_possubs(surface, own_lat, own_lon, center, radar_radius, pixels_per_nm, rotation_deg):
@@ -20445,7 +20477,7 @@ def draw_map_background(surface):
     """Coast outlines only, placed by the same calculation as every symbol."""
     zoom = float(map_layer.zoom)
     size = surface.get_size()
-    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, possub_visible, possub_revision, multiplayer_role, iuss_bearings_visible, MULTIPLAYER_PLAYER_TYPE)
+    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, possub_visible, possub_revision, multiplayer_role)
     if coast_cache["key"] != key:
         if coast_cache["surface"] is None or coast_cache["surface"].get_size() != size:
             coast_cache["surface"] = pygame.Surface(size).convert()
@@ -20844,78 +20876,62 @@ def draw_dipper_page(surface):
 
 # --- IUSS: fixed arrays on the seabed ---
 # The host's arrays listen all the time. Now and then a report comes in, some
-# minutes late: POSSUB areas where two arrays agree, bearings where one hears it.
+# minutes late, as a plaindress HF message: a POSSUB area where two arrays agree,
+# or a long thin one where a single array hears it. The player plots it from there.
 IUSS_LOOK_GAP_SECONDS = 3.0  # one array at a time
 IUSS_LOOKS = 12  # used for a report: about five minutes
 IUSS_REPORT_SECONDS = 600.0
 IUSS_FIRST_REPORT_SECONDS = 300.0
 IUSS_DELAY_SECONDS = 180.0
-IUSS_AREA_LIFE_SECONDS = 3600.0
+IUSS_CONTACT_LIFE_SECONDS = 3600.0  # heard again within this: the same number
+IUSS_FREQUENCY_KHZ = 7520.0
+IUSS_MESSAGE_SECONDS = 60.0
+IUSS_MAX_AREAS, IUSS_MAX_BEARINGS = 3, 2  # in one message
 IUSS_ROWS = 400
 IUSS_SAME_AREA_NM = 15.0
 iuss_enabled = True
-iuss_strength = "LOW"
 iuss_arrays = []
-iuss_areas = []
-iuss_lone_tracks = []  # [((lat, lon), track)] from the last report
+iuss_contacts = []  # what has been reported, so it keeps its number
+iuss_last_number = 0
 iuss_pending = []  # reports on their way
 iuss_job = None
 iuss_next_array = 0
 iuss_next_look = 0.0
 iuss_next_report = None
-iuss_last_grow = 0.0
-iuss_report_time = ""
 iuss_selected = 0
-iuss_bearings_visible = True
 iuss_random = np.random.default_rng()
 iuss_plot_cache = {"key": None, "surface": None}
 
 
 def iuss_config():
     return {
-        "enabled": iuss_enabled, "strength": iuss_strength,
+        "enabled": iuss_enabled,
         "arrays": [{"name": item["name"], "lat": item["place"][0], "lon": item["place"][1]} for item in iuss_arrays],
     }
 
 
 def load_iuss(section):
     """Set up the arrays from the scenario, with nothing heard yet."""
-    global iuss_enabled, iuss_strength, iuss_next_report, iuss_selected, iuss_report_time, iuss_next_array
+    global iuss_enabled, iuss_next_report, iuss_selected, iuss_next_array
     section = section if isinstance(section, dict) else {}
     iuss_enabled = bool(section.get("enabled", True))
-    iuss_strength = section.get("strength") if section.get("strength") in iuss.STRENGTHS else "LOW"
     iuss_arrays[:] = [{
         "name": name, "place": (lat_value, lon_value), "depth": sea_depth_at(lat_value, lon_value) or 500.0,
-        "water": None, "looks": [], "count": 0, "tracks": [], "reported": [],
+        "water": None, "looks": [], "count": 0, "tracks": [],
         "gram": np.zeros((IUSS_ROWS, iuss.HIGH_HZ - iuss.LOW_HZ + 1), dtype=np.uint8),
     } for name, lat_value, lon_value in iuss.load_arrays(section.get("arrays"))]
-    for items in (iuss_areas, iuss_lone_tracks, iuss_pending):
-        items.clear()
-    iuss_next_report, iuss_selected, iuss_report_time, iuss_next_array = None, 0, "", 0
-    changed_possubs()
+    iuss_contacts.clear()
+    iuss_pending.clear()
+    iuss_next_report, iuss_selected, iuss_next_array = None, 0, 0
 
 
-def set_iuss(enabled=None, strength=None):
-    global iuss_enabled, iuss_strength
-    if strength is not None:
-        iuss_strength = strength
-    if enabled is not None:
-        iuss_enabled = enabled
-        if not enabled:
-            for items in (iuss_areas, iuss_lone_tracks, iuss_pending):
-                items.clear()
-            changed_possubs()
+def set_iuss(enabled):
+    global iuss_enabled
+    iuss_enabled = enabled
+    if not enabled:
+        iuss_pending.clear()
     if isinstance(config, dict):
         config["iuss"] = iuss_config()  # SAVE and crash recovery keep it
-
-
-def iuss_shown():
-    """Not for submarines, and a player who joined gets the host's areas instead."""
-    return iuss_enabled and multiplayer_role != "JOIN" and not player_is_submarine()
-
-
-def iuss_shown_areas():
-    return iuss_areas if iuss_shown() else []
 
 
 def iuss_sources():
@@ -20929,7 +20945,7 @@ def iuss_sources():
     ) for contact in contacts if getattr(contact, "tones", None) and not is_dicass_ping_contact(contact)]
 
 
-def iuss_arrivals(array, sources, gain_db, now):
+def iuss_arrivals(array, sources, now):
     """The sound reaching one array: (Hz, bearing, dB over the noise)."""
     place = array["place"]
     if array["water"] is None:  # its own, not the player's
@@ -20947,16 +20963,16 @@ def iuss_arrivals(array, sources, gain_db, now):
         for freq, db, harmonics, drop in source.tones:
             if freq > iuss.HIGH_HZ:
                 continue
-            level = gain_db + difar_received_db(db, distance, freq, source.depth, array["depth"], path, array["water"]) - difar_background_noise_db(freq)
+            level = iuss.GAIN_DB + difar_received_db(db, distance, freq, source.depth, array["depth"], path, array["water"]) - difar_background_noise_db(freq)
             heard = doppler_shifted_frequency(freq, source, *place)
             found.extend((heard * n, bearing, level - drop * (n - 1)) for n in range(1, harmonics + 1) if heard * n <= iuss.HIGH_HZ)
     return found
 
 
-def run_iuss_look(array, sources, gain_db):
+def run_iuss_look(array, sources):
     """One array listens once. Runs in its own thread."""
     try:
-        power, lines = iuss.look(iuss_arrivals(array, sources, gain_db, time.time()), iuss_random)
+        power, lines = iuss.look(iuss_arrivals(array, sources, time.time()), iuss_random)
         array["looks"] = (array["looks"] + [lines])[-IUSS_LOOKS:]
         array["tracks"] = iuss.tracks(array["looks"])
         row = np.clip((10.0 * np.log10(power) - 0.1) * 110.0, 1, 255)
@@ -20966,42 +20982,62 @@ def run_iuss_look(array, sources, gain_db):
         print(f"[IUSS] {array['name']} failed: {exc}")
 
 
+def iuss_number(like, now, same, **found):
+    """The label for a contact: the one it had if it was reported before."""
+    global iuss_last_number
+    contact = next((item for item in iuss_contacts if item["like"] == like and item["time"] != now and same(item)), None)
+    if contact is None:
+        plotted = [int(area["label"][5:]) for area in possub_areas if re.fullmatch(r"IUSS \d+", area["label"])]
+        iuss_last_number = max(plotted + [iuss_last_number]) + 1
+        contact = {"label": f"IUSS {iuss_last_number}", "like": like}
+        iuss_contacts.append(contact)
+    contact.update(found, time=now)
+    return contact["label"]
+
+
 def make_iuss_report(now):
-    """Put what the arrays have measured on its way."""
+    """Write down what the arrays have measured. Nothing is sent if that is nothing."""
+    iuss_contacts[:] = [item for item in iuss_contacts if now - item["time"] < IUSS_CONTACT_LIFE_SECONDS]
     heard = [(array["place"], list(array["tracks"])) for array in iuss_arrays]
     fixes, alone = iuss.fixes(heard, lambda a, b: sea_depth_at(a, b) != 0.0)
-    iuss_pending.append({"due": now + IUSS_DELAY_SECONDS, "time": now, "heard": [items for _, items in heard], "fixes": fixes, "alone": alone})
-
-
-def receive_iuss_report(report):
-    global iuss_report_time
-    iuss_report_time = datetime.datetime.fromtimestamp(report["time"], datetime.timezone.utc).strftime("%H%MZ")
-    for array, items in zip(iuss_arrays, report["heard"]):
-        array["reported"] = items
-    iuss_lone_tracks[:] = report["alone"]
-    updated = []
-    for fix in report["fixes"]:
-        old = next((
-            area for area in iuss_areas if area["like"] == fix["like"] and not any(area is item for item in updated)
-            and iuss.distance_nm(area["middle"], fix["middle"]) <= IUSS_SAME_AREA_NM + fix["spread"]
-        ), None)
-        if old is None:
-            used = {area["label"] for area in iuss_areas}
-            old = {"label": next(f"IUSS {n}" for n in range(1, 1000) if f"IUSS {n}" not in used)}
-            iuss_areas.append(old)
-            if iuss_shown():
-                notify(f"IUSS report: possible submarine, sounds like {fix['like']}. See {old['label']} on the map.", "warn")
-        old.update(
-            time=iuss_report_time, born=report["time"], middle=fix["middle"], corners=fix["corners"], like=fix["like"],
-            points=iuss.grown(fix["middle"], fix["corners"], (time.time() - report["time"]) / 3600.0)
+    found = []
+    for fix in fixes[:IUSS_MAX_AREAS]:
+        label = iuss_number(
+            fix["like"], now, lambda item: "middle" in item and iuss.distance_nm(item["middle"], fix["middle"]) <= IUSS_SAME_AREA_NM + fix["spread"],
+            middle=fix["middle"]
         )
-        updated.append(old)
-    changed_possubs()
+        found.append({
+            "label": label, "like": fix["like"], "arrays": [iuss_arrays[i]["name"] for i in fix["from"]],
+            "bearing": None, "points": fix["corners"],
+        })
+    for index, track in sorted(alone, key=lambda item: -item[1]["level"])[:IUSS_MAX_BEARINGS]:
+        array, bearing = iuss_arrays[index], track["bearing"]
+        label = iuss_number(
+            track["like"], now, lambda item: item.get("array") == index and abs(iuss.turn_between(item["bearing"], bearing)) <= 10.0,
+            array=index, bearing=bearing
+        )
+        found.append({
+            "label": label, "like": track["like"], "arrays": [array["name"]],
+            "bearing": bearing, "points": iuss.wedge(array["place"], bearing),
+        })
+    if found:
+        iuss_pending.append({"due": now + IUSS_DELAY_SECONDS, "time": now, "contacts": found})
+
+
+def send_iuss_report(report, now):
+    """Host: put a report on HF, in clear."""
+    global hf_serial
+    hf_serial += 1
+    utc = datetime.timezone.utc
+    text = iuss.write_message(
+        report["contacts"], hf_serial, datetime.datetime.fromtimestamp(report["time"], utc), datetime.datetime.fromtimestamp(now, utc)
+    )
+    vlf_transmit("SKELTON", now, IUSS_MESSAGE_SECONDS, text, IUSS_FREQUENCY_KHZ, vlf_hf_range(), plain=True)
 
 
 def update_iuss():
-    """Main loop: start the next look, and handle reports and ageing areas."""
-    global iuss_job, iuss_next_array, iuss_next_look, iuss_next_report, iuss_last_grow
+    """Main loop: start the next look, and make and send reports."""
+    global iuss_job, iuss_next_array, iuss_next_look, iuss_next_report
     if not iuss_enabled or multiplayer_role == "JOIN" or (in_menu and not multiplayer_is_host_role()):
         return
     now = time.time()
@@ -21011,19 +21047,32 @@ def update_iuss():
         iuss_next_look = now + IUSS_LOOK_GAP_SECONDS
         array = iuss_arrays[iuss_next_array % len(iuss_arrays)]
         iuss_next_array += 1
-        iuss_job = Thread(target=run_iuss_look, args=(array, iuss_sources(), iuss.STRENGTHS[iuss_strength]), daemon=True)
+        iuss_job = Thread(target=run_iuss_look, args=(array, iuss_sources()), daemon=True)
         iuss_job.start()
     if now >= iuss_next_report:
         iuss_next_report = now + IUSS_REPORT_SECONDS
         make_iuss_report(now)
     while iuss_pending and now >= iuss_pending[0]["due"]:
-        receive_iuss_report(iuss_pending.pop(0))
-    if iuss_areas and now - iuss_last_grow >= 60.0:
-        iuss_last_grow = now
-        iuss_areas[:] = [area for area in iuss_areas if now - area["born"] < IUSS_AREA_LIFE_SECONDS]
-        for area in iuss_areas:
-            area["points"] = iuss.grown(area["middle"], area["corners"], (now - area["born"]) / 3600.0)
-        changed_possubs()
+        send_iuss_report(iuss_pending.pop(0), now)
+
+
+def draw_iuss_messages(surface, top):
+    """The IUSS messages this aircraft has received, newest first."""
+    small = cached_sys_font(TAC_FONT, 13)
+    mono = cached_sys_font(TAC_FONT, 15)
+    surface.blit(small.render("RECEIVED MESSAGES", True, TAC_DIM), (24, top))
+    messages = [item for item in hf_received if item.get("plain")]
+    if not messages:
+        surface.blit(mono.render("None yet.", True, TAC_DIM), (24, top + 24))
+    width, height = surface.get_size()
+    for index, item in enumerate(messages[:max(1, (height - TAC_STATUS_H - top - 24) // 32)]):
+        y = top + 22 + index * 32
+        when = datetime.datetime.fromtimestamp(item["start"], datetime.timezone.utc).strftime("%H%MZ")
+        _, status, colour = hf_state_of(item)
+        labels = ", ".join(area["label"] for area in iuss.read_message(hf_text(item)))
+        for text, x, text_colour in ((when, 24, TAC_TEXT), (status, 100, colour), (labels, 230, POSSUB_YELLOW)):
+            surface.blit(mono.render(text, True, text_colour), (x, y + 6))
+        hf_draw_button(surface, pygame.Rect(width - 104, y, 80, 28), "READ", lambda i=item["id"]: (open_hf_tab("RECEIVERS"), hf_select(i)))
 
 
 def draw_iuss_page(surface):
@@ -21034,42 +21083,28 @@ def draw_iuss_page(surface):
     mono = cached_sys_font(TAC_FONT, 15)
     title = cached_sys_font(TAC_FONT, 20, True).render("SEABED SURVEILLANCE", True, TAC_TEXT)
     surface.blit(title, (24, 50))
-    if player_is_submarine() or multiplayer_role == "JOIN":
-        text = "NOT AVAILABLE IN A SUBMARINE." if player_is_submarine() else "THE HOST RUNS THE ARRAYS. THEIR AREAS SHOW ON YOUR MAP."
-        surface.blit(mono.render(text, True, TAC_AMBER), (24, 92))
+    if player_is_submarine():
+        surface.blit(mono.render("NOT AVAILABLE IN A SUBMARINE.", True, TAC_AMBER), (24, 92))
+        return
+    if multiplayer_role == "JOIN":
+        surface.blit(mono.render(f"THE HOST RUNS THE ARRAYS. THEY REPORT ON HF, {IUSS_FREQUENCY_KHZ:.1f} kHz.", True, TAC_DIM), (24, 92))
+        draw_iuss_messages(surface, 130)
         return
 
-    def button(x, y, w, label, action, lit=None):
-        rect = pygame.Rect(x, y, w, 30)
-        hf_draw_button(surface, rect, label, action)
-        if lit:
-            pygame.draw.rect(surface, lit, rect, 2)
-        return rect.right + 6
-
-    x = button(24, 84, 84, "IUSS ON" if iuss_enabled else "IUSS OFF", lambda: set_iuss(enabled=not iuss_enabled), TAC_GREEN if iuss_enabled else None)
-    x = surface.blit(small.render("STRENGTH", True, TAC_DIM), (x + 14, 92)).right + 8
-    for name in iuss.STRENGTHS:
-        x = button(x, 84, 74, name, lambda n=name: set_iuss(strength=n), TAC_BLUE if name == iuss_strength else None)
-    if not iuss_enabled:
-        text = "OFF"
-    elif iuss_pending:
-        text = f"REPORT COMING IN {max(0, iuss_pending[0]['due'] - time.time()) / 60:.0f} MIN"
-    else:
-        text = f"NEXT REPORT IN {max(0, (iuss_next_report or time.time() + IUSS_FIRST_REPORT_SECONDS) + IUSS_DELAY_SECONDS - time.time()) / 60:.0f} MIN"
-    surface.blit(small.render(f"{text}   LAST {iuss_report_time or 'NONE'}", True, TAC_DIM), (x + 14, 92))
+    rect = pygame.Rect(24, 84, 84, 30)
+    hf_draw_button(surface, rect, "IUSS ON" if iuss_enabled else "IUSS OFF", lambda: set_iuss(not iuss_enabled))
+    if iuss_enabled:
+        pygame.draw.rect(surface, TAC_GREEN, rect, 2)
+        surface.blit(small.render(f"REPORTS ON HF, {IUSS_FREQUENCY_KHZ:.1f} kHz, ABOUT EVERY {IUSS_REPORT_SECONDS / 60:.0f} MINUTES IF ANYTHING IS HEARD", True, TAC_DIM), (124, 92))
 
     selected = min(iuss_selected, len(iuss_arrays) - 1)
     for index, item in enumerate(iuss_arrays):
         row = pygame.Rect(24, 126 + index * 26, width - 48, 26)
         if index == selected:
             pygame.draw.rect(surface, (36, 56, 78), row)
-        subs = sum(track["kind"] == "SUBMARINE" for track in item["reported"])
         about = f"{abs(item['place'][0]):.1f}{'N' if item['place'][0] >= 0 else 'S'} {abs(item['place'][1]):.1f}{'E' if item['place'][1] >= 0 else 'W'}   {item['depth']:,.0f} M"
         surface.blit(mono.render(item["name"], True, TAC_TEXT), (row.x + 10, row.y + 5))
         surface.blit(small.render(about, True, TAC_DIM), (row.x + 150, row.y + 6))
-        surface.blit(small.render(f"{len(item['reported'])} HEARD", True, TAC_DIM), (row.x + 390, row.y + 6))
-        if subs:
-            surface.blit(small.render(f"{subs} POSSUB", True, POSSUB_YELLOW), (row.x + 500, row.y + 6))
         hf_buttons.append((row.move(LEFT_PANEL_WIDTH, 0), lambda i=index: globals().update(iuss_selected=i)))
     array = iuss_arrays[selected]
 
@@ -21088,19 +21123,7 @@ def draw_iuss_page(surface):
         label = small.render(f"{hz} Hz", True, TAC_DIM)
         surface.blit(label, (min(tick - label.get_width() / 2, plot.right - label.get_width()), plot.bottom + 5))
 
-    y = plot.bottom + 30
-    columns = (("BEARING", 24), ("SOUNDS LIKE", 130), ("LINES", 300))
-    for label, column_x in columns:
-        surface.blit(small.render(label, True, TAC_DIM), (column_x, y))
-    if not array["reported"]:
-        surface.blit(mono.render("Nothing reported yet." if iuss_report_time else "Waiting for the first report.", True, TAC_DIM), (24, y + 20))
-    for index, track in enumerate(array["reported"][:7]):
-        colour = POSSUB_YELLOW if track["kind"] == "SUBMARINE" else TAC_TEXT
-        lines = "  ".join(f"{hz:.0f}" for hz in track["lines"][:9]) + " Hz"
-        for text, (_, column_x) in zip((f"{track['bearing'] % 360:03.0f}", track["like"] or track["kind"], lines), columns):
-            surface.blit(mono.render(text, True, colour), (column_x, y + 20 + index * 21))
-    if len(array["reported"]) > 7:
-        surface.blit(small.render(f"+{len(array['reported']) - 7} MORE", True, TAC_DIM), (width - 100, y))
+    draw_iuss_messages(surface, plot.bottom + 34)
 
 
 load_iuss(config.get("iuss") if isinstance(config, dict) else None)

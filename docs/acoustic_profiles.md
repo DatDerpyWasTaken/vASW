@@ -121,20 +121,16 @@ In PASSIVE a dipping sonar sends nothing and hears exactly what a DIFAR at the s
 
 ## IUSS Seabed Arrays
 
-Eight fixed arrays listen between 30 and 1000 Hz. Each one builds the sound at 40 hydrophones about every 25 seconds and measures the lines and bearings from it. It uses the same losses as the sonobuoys, with the water at the array. Reports come every 10 minutes, 3 minutes late, and use about the last 5 minutes of listening.
+Eight fixed arrays listen between 30 and 1000 Hz. Each one builds the sound at 40 hydrophones about every 25 seconds and measures the lines and bearings from it. It uses the same losses as the sonobuoys, with the water at the array. The arrays add 25 dB over one hydrophone. They look at the last 5 minutes every 10 minutes, and if anything sounds like a submarine they send a message 3 minutes later.
 
-- One array hears a submarine: a dotted yellow bearing line on the map.
-- Two arrays agree: a yellow `IUSS` area, 4 degrees either side of both bearings. It grows by 8 NM an hour and goes after an hour without a new report.
-- Two lines that fit a submarine and not one ship are needed, so merchant traffic sometimes gives false areas.
-
-| Strength | Gain over one hydrophone |
-| --- | ---: |
-| LOW (default) | 20 dB |
-| NORMAL | 25 dB |
-| HIGH | 30 dB |
+- Messages go out in plaindress, not encrypted, on 7520.0 kHz from Skelton. They show in RECEIVERS and need no key. Submarines don't receive them.
+- Two arrays agree: the message gives an area, 4 degrees either side of both bearings.
+- One array hears it: the message gives the bearing and a long thin area along it.
+- Press PLOT in RECEIVERS to draw the area on the map. A newer area for the same contact replaces the old one. The area doesn't grow by itself: allow 8 NM for each hour since it was heard.
+- Two lines that fit a submarine and not one ship are needed, so merchant traffic sometimes gives false reports.
 
 Set your own arrays (up to 8) in `config.json`:
 
-`"iuss": {"enabled": true, "strength": "LOW", "arrays": [{"name": "ROCKALL", "lat": 56.8, "lon": -11.8}]}`
+`"iuss": {"enabled": true, "arrays": [{"name": "ROCKALL", "lat": 56.8, "lon": -11.8}]}`
 
-The places and strengths are game values, not real ones.
+The places, the gain and the frequency are game values, not real ones.

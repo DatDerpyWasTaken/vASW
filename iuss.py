@@ -3,10 +3,13 @@
 Each look builds the sound at every hydrophone, finds the steady lines in it and
 measures where each one comes from. Reports are made only from what was measured:
 a line set that fits a submarine gives a bearing, and two arrays give an area.
-Array places and strengths are made up for the game."""
+Array places and their gain are made up for the game."""
 import math
+import re
 
 import numpy as np
+
+import hf_comms
 
 EARTH_NM = 3440.065
 SOUND_MPS = 1500.0
@@ -19,8 +22,9 @@ WANDER_DEG = 1.5  # currents and fronts bend the sound a little
 BEARING_ERROR_DEG = 4.0  # either side, for an area
 MAX_RANGE_NM = 300.0
 MIN_CROSSING_DEG = 20.0
-DRIFT_KT = 8.0  # how fast an area grows while it gets older
-STRENGTHS = {"LOW": 20.0, "NORMAL": 25.0, "HIGH": 30.0}  # dB added by the long array
+DRIFT_KT = 8.0  # how fast a submarine may leave the area
+WEDGE_NM = 180.0  # how far out the area of a single bearing goes
+GAIN_DB = 25.0  # added by the long array
 DEFAULT_ARRAYS = (
     ("ROCKALL", 56.8, -11.8), ("FAROES", 60.2, -7.0), ("SHETLAND", 62.2, -1.5),
     ("PORCUPINE", 52.6, -15.0), ("BISCAY", 47.6, -8.5), ("HEBRIDES", 58.9, -8.6), ("HATTON", 57.5, -16.5),
@@ -246,7 +250,7 @@ def same_boat(one, two):
 
 def fixes(heard, is_sea=lambda lat, lon: True):
     """heard: [((lat, lon), tracks)] per array. Areas where two arrays agree on a submarine, smallest first,
-    and the submarine bearings that no other array could cross."""
+    and (array number, track) for the submarine bearings that no other array could cross."""
     marked = [(i, place, track) for i, (place, items) in enumerate(heard) for track in items]
     found = []
     for index, (i, place1, one) in enumerate(marked):
@@ -258,7 +262,7 @@ def fixes(heard, is_sea=lambda lat, lon: True):
                 continue
             middle, corners = result
             spread = max(distance_nm(middle, corner) for corner in corners)
-            found.append({"middle": middle, "corners": corners, "spread": spread, "like": one["like"] or two["like"], "tracks": (id(one), id(two))})
+            found.append({"middle": middle, "corners": corners, "spread": spread, "like": one["like"] or two["like"], "from": [i, j], "tracks": (id(one), id(two))})
     found.sort(key=lambda item: item["spread"])
     kept, used = [], set()
     for item in found:
@@ -267,21 +271,65 @@ def fixes(heard, is_sea=lambda lat, lon: True):
             kept.append(item)
         if near_kept or item in kept:
             used.update(item["tracks"])
-    return kept, [(place, track) for _, place, track in marked if track["like"] and id(track) not in used]
+    return kept, [(i, track) for i, _, track in marked if track["like"] and id(track) not in used]
 
 
-def grown(middle, corners, hours):
-    """The area after some time: the submarine may have moved any way."""
-    extra = DRIFT_KT * max(0.0, hours)
-    result = []
-    for corner in corners:
-        away = distance_nm(middle, corner)
-        start, end = _vector(*middle), _vector(*corner)
-        side = end - start * float(start @ end)
-        side /= max(1e-12, float(np.linalg.norm(side)))
-        angle = (away + extra) / EARTH_NM
-        result.append(_place(start * math.cos(angle) + side * math.sin(angle)))
-    return result
+def wedge(place, bearing):
+    """The long thin area that one bearing gives."""
+    return [tuple(place)] + [along(*place, bearing + off, WEDGE_NM) for off in (-BEARING_ERROR_DEG, 0.0, BEARING_ERROR_DEG)]
+
+
+# --- Plaindress messages ---
+
+def _position(lat, lon):
+    def part(value, digits, letters):
+        minutes = round(abs(value) * 60)
+        return f"{minutes // 60:0{digits}d}{minutes % 60:02d}{letters[value < 0]}"
+    return f"{part(lat, 2, 'NS')} {part(lon, 3, 'EW')}"
+
+
+def write_message(contacts, serial, heard_at, now):
+    """contacts: {"label", "like", "arrays", "bearing" or None, "points"}. Times are UTC."""
+    time_heard = heard_at.strftime("%H%MZ")
+    lines = []
+    for number, contact in enumerate(contacts, 1):
+        lines += [
+            f"{number}. POSSUB {contact['label']}. SOUNDS LIKE {contact['like']}.",
+            f"HEARD AT {time_heard} BY {' AND '.join(contact['arrays'])}." +
+            (f" BEARING {round(contact['bearing']) % 360:03d}." if contact["bearing"] is not None else ""),
+            f"AREA OF {len(contact['points'])} POINTS:",
+        ]
+        places = [_position(*point) for point in contact["points"]]
+        lines += ["  ".join(places[i:i + 2]) for i in range(0, len(places), 2)]
+    return hf_comms.clean_text("\n".join([
+        f"VZCZCIUS{100 + serial % 900:03d}",
+        "(FIGS)JJJJJSSSSS(LTRS)PP ALL AIRCRAFT",
+        f"DE IUSS {serial % 1000:03d} {hf_comms.dtg(now)}",
+        "ZNR UUUUU",
+        f"P {hf_comms.dtg(now)}",
+        "FM IUSS",
+        "TO ALL AIRCRAFT",
+        "BT",
+        "PRIORITY",
+        *lines,
+        f"ALLOW {DRIFT_KT:.0f} NM FOR EACH HOUR SINCE {time_heard}.",
+        "BT",
+        "NNNN",
+    ]).upper())
+
+
+def read_message(text):
+    """The areas in a message, leaving out any that didn't come through whole."""
+    areas = []
+    pattern = r"^\d+\. POSSUB (IUSS \d+)\. .*\nHEARD AT (\d{4}Z) .*\nAREA OF (\d+) POINTS:\n((?:\d{4}[NS] \d{5}[EW](?:  |\n))+)"
+    for label, heard, count, places in re.findall(pattern, text, re.MULTILINE):
+        points = [
+            ((int(a) + int(b) / 60) * (-1 if ns == "S" else 1), (int(c) + int(d) / 60) * (-1 if ew == "W" else 1))
+            for a, b, ns, c, d, ew in re.findall(r"(\d\d)(\d\d)([NS]) (\d{3})(\d\d)([EW])", places)
+        ]
+        if len(points) == int(count):
+            areas.append({"label": label, "time": heard, "points": points})
+    return areas
 
 
 def load_arrays(items):

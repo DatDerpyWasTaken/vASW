@@ -29,6 +29,7 @@ import pyscroll
 import pyscroll.data
 from pyscroll.group import PyscrollGroup
 from pytmx.util_pygame import load_pygame
+import mad
 import functools
 import json
 import traceback
@@ -17819,6 +17820,10 @@ def draw_radar_display(surface):
     draw_cached_radar_terrain(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
     draw_radar_danger_areas(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg)
     draw_radar_possubs(surface, own_lat, own_lon, center, radar_radius, pixels_per_nm, rotation_deg)
+    draw_mad_marks(
+        surface, lambda a, o: radar_point_from_latlon(a, o, own_lat, own_lon, center, pixels_per_nm, rotation_deg),
+        lambda a, o: pixels_per_nm, lambda point: center.distance_to(point) < radar_radius,
+    )
 
     for ring in (0.25, 0.5, 0.75, 1.0):
         ring_radius = int(radar_radius * ring)
@@ -18324,7 +18329,7 @@ HF_DEFAULT_URL = "https://modvirtual.net/api/map/hf"
 HF_FETCH_SECONDS = 15.0
 HF_DEPTH_RATE_MPS = 2.0
 HF_RETRY_SECONDS = 120.0
-HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER", "IUSS", "SEA RADAR")
+HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER", "IUSS", "SEA RADAR", "MAD")
 hf_results = Queue()
 hf_fetch_running = False
 hf_last_fetch = 0.0
@@ -20007,7 +20012,7 @@ depth_labels_visible = True
 MAP_OPTIONS = (
     ("DANGER AREAS", "danger_areas_visible"), ("AREA NAMES", "danger_area_names_visible"),
     ("DEPTH LINES", "depth_lines_visible"), ("DEPTH NUMBERS", "depth_labels_visible"),
-    ("POSSUB AREAS", "possub_visible"),
+    ("POSSUB AREAS", "possub_visible"), ("MAD MARKS", "mad_marks_visible"),
 )
 map_options_open = False
 searches_open = False
@@ -20337,6 +20342,8 @@ def draw_map_options(surface):
     button = map_options_button_rect()
     draw_small_button(surface, button.move(-3 * 102, 0), "SEA RADAR", open_sea_radar, mouse)
     draw_small_button(surface, button.move(-4 * 102, 0), "IR CAMERA", start_ir_camera, mouse, ir_process is not None)
+    if mad_fitted():
+        draw_small_button(surface, button.move(-5 * 102, 0), "MAD", open_mad, mouse, time.time() < mad_lamp_until)
     if not map_options_open:
         return
     panel = pygame.Rect(0, button.bottom + 4, 200, 8 + 28 * len(MAP_OPTIONS))
@@ -22023,6 +22030,417 @@ def update_ir_camera():
 
 
 load_iuss(config.get("iuss") if isinstance(config, dict) else None)
+
+# --- MAD: the magnetic anomaly detector (mad.py, docs/mad.md) ---
+# Looks like a Nimrod's: a grey panel, and a pen recorder on moving paper.
+MAD_SCALES = (1, 2, 5, 10, 25, 100)  # gamma from the middle of the paper to its edge
+MAD_PAPER_SPEEDS = (("SLOW", 5.0), ("FAST", 12.0))  # pixels a second
+MAD_MARKS_KEPT = 40
+MAD_SHIP_M = 130.0  # a ship of unknown length
+MAD_USV_M = 11.0
+MAD_PANEL, MAD_PANEL_LIGHT, MAD_PANEL_DARK = (78, 85, 88), (112, 120, 122), (44, 49, 52)
+MAD_ENGRAVED = (226, 228, 220)
+MAD_PAPER, MAD_PAPER_LINE, MAD_PAPER_BOLD = (233, 226, 203), (205, 206, 178), (164, 176, 148)
+MAD_INK, MAD_RED_INK, MAD_PENCIL = (26, 34, 92), (186, 36, 34), (104, 100, 92)
+MAD_MARK_COLOUR, MAD_CHEAT_COLOUR = (255, 150, 70), (255, 92, 232)
+mad_set = mad.Detector()
+mad_power = mad_auto = mad_tone = True
+mad_scale = 1
+mad_paper = 0
+mad_marks = []  # dicts: lat, lon, time, gamma, number, cheat
+mad_mark_count = 0
+mad_marks_visible = True
+mad_lamp_until = 0.0
+mad_cheat = mad_cheat_quiet = False
+mad_cheat_boost = 1.0
+mad_test_sub = None
+mad_tone_sound = make_alert_sound(hf_audio.alert_tone(ALERT_RATE, ((1000, 0.5),)))  # 1 kHz
+
+
+def mad_fitted():
+    return not player_is_ship_or_sub()
+
+
+def mad_cheating():
+    """Never in somebody else's game."""
+    return mad_cheat and multiplayer_role != "JOIN"
+
+
+def mad_things(near=True):
+    """The steel about: submarines and ships, and the cheat mode's test sub."""
+    out = []
+    for contact in contacts:
+        if is_dicass_ping_contact(contact) or not hasattr(contact, "contact_lat"):
+            continue
+        if near and abs(contact.contact_lat - float(lat)) > 0.05:
+            continue
+        kind = str(getattr(contact, "internal_class", "") or "")
+        name = str(getattr(contact, "name", "") or "") or kind
+        ship = contact_is_surface_ship(contact)
+        if ship:
+            tonnes = mad.tonnes_of_ship(MAD_USV_M if contact_is_usv(contact) else float(getattr(contact, "length_m", 0) or 0) or MAD_SHIP_M)
+        elif kind == "Emitter" or not contact_is_submarine(contact):
+            continue  # a sound, not a hull
+        else:
+            tonnes = mad.TONNES.get(kind) or mad.TONNES.get(name, mad.USUAL_SUB_TONNES)
+        out.append({
+            "lat": float(contact.contact_lat), "lon": float(contact.contact_long), "heading": float(getattr(contact, "bearing", 0) or 0),
+            "depth": 0.0 if ship else max(0.0, float(getattr(contact, "depth", 0) or 0)), "tonnes": tonnes,
+            "seed": getattr(contact, "track_number", 0), "known": not contact_is_secret(contact), "name": name or "SUB", "ship": ship,
+        })
+    if mad_test_sub is not None and mad_cheating():
+        out.append(mad_test_sub)
+    return out
+
+
+def update_mad():
+    """Main loop: take the readings due, and mark what is found."""
+    height = aircraft_height_ft()
+    if in_menu or not mad_power or not mad_fitted() or lat is None or long is None or height is None:
+        return
+    cheating = mad_cheating()
+    water = sea_depth_at(lat, long)
+    place = (float(lat), float(long), height * 0.3048, float(hdg or 0) % 360)
+    for contact in mad_set.update(
+        time.time(), place, mad_things(), 1000.0 if water is None else water,
+        noise=not (cheating and mad_cheat_quiet), boost=mad_cheat_boost if cheating else 1.0,
+    ):
+        if mad_auto:
+            add_mad_mark(contact)
+
+
+def add_mad_mark(contact):
+    global mad_mark_count, mad_lamp_until
+    mad_mark_count += 1
+    mad_marks.append({**contact, "number": mad_mark_count, "cheat": mad_cheating()})
+    del mad_marks[:-MAD_MARKS_KEPT]
+    mad_lamp_until = time.time() + 6.0
+    notify(f"MAD {mad_mark_count}: {contact['lat']:.3f} {contact['lon']:.3f}", "info")
+    if mad_tone:
+        play_alert(mad_tone_sound)
+
+
+def mark_mad_now():
+    if mad_power and mad_set.place is not None and mad_set.chart:
+        when, gamma, _ = mad_set.chart[-1]
+        add_mad_mark({"lat": mad_set.place[0], "lon": mad_set.place[1], "time": when, "gamma": abs(gamma)})
+
+
+def clear_mad_marks():
+    global mad_mark_count
+    mad_marks.clear()
+    mad_mark_count = 0
+
+
+def toggle_mad_power():
+    global mad_power
+    mad_power = not mad_power
+    mad_set.clock = None  # settles again when it is switched on; the paper keeps what is drawn
+
+
+def step_mad_scale(way):
+    global mad_scale
+    mad_scale = max(0, min(len(MAD_SCALES) - 1, mad_scale + way))
+
+
+def place_mad_test_sub():
+    """A boat a mile and a half ahead that only the MAD can feel. It is not in the game."""
+    global mad_test_sub
+    if mad_test_sub is not None or lat is None:
+        mad_test_sub = None
+        return
+    where = destination_from_bearing(float(lat), float(long), float(hdg or 0), 1.5)
+    mad_test_sub = {
+        "lat": where[0], "lon": where[1], "heading": (float(hdg or 0) + 60) % 360, "depth": 60.0, "tonnes": mad.TONNES["Akula"],
+        "seed": 1, "known": True, "name": "TEST SUB", "ship": False,
+    }
+
+
+def open_mad():
+    if multiplayer_role != "SERVER":
+        open_hf_tab("MAD")
+
+
+def mad_mark_label(mark):
+    return f"MAD {mark['number']}  {time.strftime('%H%MZ', time.gmtime(mark['time']))}"
+
+
+def draw_mad_marks(surface, to_screen, pixels_per_nm, inside=lambda point: True):
+    """MAD marks on the map or radar, and in cheat mode where everything really is."""
+    small = cached_sys_font(TAC_FONT, 13)
+    for mark in mad_marks if mad_marks_visible else ():
+        x, y = to_screen(mark["lat"], mark["lon"])
+        if not inside((x, y)):
+            continue
+        colour = MAD_CHEAT_COLOUR if mark["cheat"] else MAD_MARK_COLOUR
+        pygame.draw.lines(surface, colour, True, ((x, y - 9), (x + 9, y), (x, y + 9), (x - 9, y)), 2)
+        pygame.draw.circle(surface, colour, (x, y), 2)
+        surface.blit(small.render(mad_mark_label(mark), True, colour), (x + 14, y - 7))
+    if not mad_cheating() or lat is None or not mad_fitted():
+        return
+    height = (aircraft_height_ft() or 0.0) * 0.3048
+    for thing in mad_things(near=False):
+        if thing["ship"] or not thing["known"]:
+            continue
+        x, y = to_screen(thing["lat"], thing["lon"])
+        if not inside((x, y)):
+            continue
+        for a, b in (((-6, -6), (6, 6)), ((-6, 6), (6, -6))):
+            pygame.draw.line(surface, MAD_CHEAT_COLOUR, (x + a[0], y + a[1]), (x + b[0], y + b[1]), 2)
+        surface.blit(small.render(f"{thing['name'].upper()} {thing['depth']:.0f} M", True, MAD_CHEAT_COLOUR), (x + 10, y + 8))
+        reach = mad.reach_m(thing["tonnes"] * mad_cheat_boost, height + thing["depth"]) / 1852 * pixels_per_nm(thing["lat"], thing["lon"])
+        if 4 < reach < 4000:
+            for start in range(0, 360, 6):
+                ends = [(x + math.sin(math.radians(a)) * reach, y - math.cos(math.radians(a)) * reach) for a in (start, start + 3.5)]
+                if inside(ends[0]) and inside(ends[1]):
+                    pygame.draw.line(surface, MAD_CHEAT_COLOUR, *ends)
+    text = cached_sys_font(TAC_FONT, 15, True).render("MAD CHEAT ON", True, MAD_CHEAT_COLOUR)
+    surface.blit(text, (12, TAC_BAR_H + 30))
+
+
+def draw_mad_marks_map(surface):
+    box = surface.get_rect().inflate(200, 200)
+    draw_mad_marks(
+        surface, lambda a, o: map_layer.translate_point(latlong_to_pix(a, o)),
+        lambda a, o: pixels_per_nm_axes_at(latlong_to_pix(a, o))[0] * map_layer.zoom, box.collidepoint,
+    )
+
+
+def draw_mad_label(surface, text, centre, size=13, colour=MAD_ENGRAVED, bold=True):
+    picture = cached_sys_font("gillsansmt,gillsans,arial", size, bold).render(text, True, colour)
+    surface.blit(picture, picture.get_rect(center=centre))
+
+
+def draw_mad_knob(surface, centre, radius, names, chosen, label, step):
+    """A pointer knob. Clicking the left or right half turns it that way."""
+    spread = 250.0 if len(names) > 2 else 70.0
+    turn = [math.radians(-spread / 2 + spread * i / (len(names) - 1)) for i in range(len(names))]
+    for index, (name, a) in enumerate(zip(names, turn)):
+        way = (math.sin(a), -math.cos(a))
+        pygame.draw.aaline(surface, MAD_ENGRAVED, [centre[i] + way[i] * (radius + 4) for i in (0, 1)], [centre[i] + way[i] * (radius + 10) for i in (0, 1)])
+        draw_mad_label(surface, name, (centre[0] + way[0] * (radius + 23), centre[1] + way[1] * (radius + 19)), 13, (255, 240, 170) if index == chosen else MAD_ENGRAVED)
+    pygame.draw.circle(surface, MAD_PANEL_DARK, (centre[0] + 2, centre[1] + 3), radius + 2)
+    pygame.draw.circle(surface, (24, 25, 27), centre, radius)
+    pygame.draw.circle(surface, (58, 60, 64), centre, radius, 2)
+    pygame.draw.circle(surface, (40, 42, 45), centre, radius - 9)
+    way = (math.sin(turn[chosen]), -math.cos(turn[chosen]))
+    pygame.draw.line(surface, (240, 240, 232), [centre[i] + way[i] * 6 for i in (0, 1)], [centre[i] + way[i] * (radius - 3) for i in (0, 1)], 4)
+    draw_mad_label(surface, label, (centre[0], centre[1] + radius + 34))
+    for way, x in ((-1, centre[0] - radius - 30), (1, centre[0])):
+        hf_buttons.append((pygame.Rect(x + LEFT_PANEL_WIDTH, centre[1] - radius - 26, radius + 30, 2 * radius + 40), lambda w=way: step(w)))
+
+
+def draw_mad_switch(surface, centre, label, on, action):
+    x, y = centre
+    draw_mad_label(surface, label, (x, y - 42))
+    draw_mad_label(surface, "ON", (x, y - 27), 11)
+    draw_mad_label(surface, "OFF", (x, y + 29), 11)
+    pygame.draw.circle(surface, MAD_PANEL_DARK, (x + 1, y + 2), 14)
+    pygame.draw.circle(surface, (150, 154, 156), (x, y), 12)
+    pygame.draw.circle(surface, (30, 32, 34), (x, y), 7)
+    tip = (x, y - 15 if on else y + 15)
+    pygame.draw.line(surface, (206, 210, 212), (x, y), tip, 7)
+    pygame.draw.circle(surface, (232, 236, 238), tip, 5)
+    hf_buttons.append((pygame.Rect(x - 32 + LEFT_PANEL_WIDTH, y - 50, 64, 90), action))
+
+
+def draw_mad_lamp(surface, centre, label, colour, lit):
+    if lit:
+        pygame.draw.circle(surface, tuple(int(p * 0.6 + c * 0.4) for p, c in zip(MAD_PANEL, colour)), centre, 17)
+    pygame.draw.circle(surface, MAD_PANEL_DARK, centre, 12)
+    pygame.draw.circle(surface, colour if lit else tuple(c // 5 + 12 for c in colour), centre, 10)
+    if lit:
+        pygame.draw.circle(surface, (255, 246, 226), (centre[0] - 3, centre[1] - 3), 3)
+    draw_mad_label(surface, label, (centre[0], centre[1] + 23), 12)
+
+
+def draw_mad_push(surface, rect, label, colour, action):
+    position = internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0)
+    pygame.draw.rect(surface, MAD_PANEL_DARK, rect.move(2, 3), border_radius=4)
+    pygame.draw.rect(surface, tuple(min(255, c + 24) for c in colour) if rect.collidepoint(position) else colour, rect, border_radius=4)
+    pygame.draw.rect(surface, (20, 22, 24), rect, 1, border_radius=4)
+    draw_mad_label(surface, label, rect.center, 14, (250, 248, 240))
+    hf_buttons.append((rect.move(LEFT_PANEL_WIDTH, 0), action))
+
+
+def draw_mad_panel(surface, panel, now):
+    pygame.draw.rect(surface, MAD_PANEL, panel, border_radius=6)
+    pygame.draw.rect(surface, MAD_PANEL_LIGHT, panel, 2, border_radius=6)
+    for x in (panel.x + 14, panel.right - 14):
+        for y in (panel.y + 14, panel.bottom - 14):
+            pygame.draw.circle(surface, (150, 156, 158), (x, y), 6)
+            pygame.draw.line(surface, (60, 64, 66), (x - 4, y - 3), (x + 4, y + 3), 2)
+    draw_mad_label(surface, "MAGNETIC ANOMALY DETECTOR", (panel.centerx, panel.y + 18), 18)
+    draw_mad_label(surface, "AN/ASQ-10A", (panel.right - 80, panel.y + 18), 13)
+    gamma = mad_set.chart[-1][1] if mad_power and mad_set.chart else 0.0
+
+    # Meter, zero in the middle
+    centre = (panel.x + 112, panel.y + 146)
+    pygame.draw.circle(surface, (18, 19, 21), centre, 74)
+    pygame.draw.circle(surface, (228, 224, 208), centre, 66)
+    for mark in range(-5, 6):
+        a = math.radians(mark * 11)
+        way = (math.sin(a), -math.cos(a))
+        pygame.draw.aaline(surface, (30, 30, 30), [centre[0] + way[0] * 58, centre[1] + 18 + way[1] * 62], [centre[0] + way[0] * (48 if mark % 5 else 42), centre[1] + 18 + way[1] * (52 if mark % 5 else 46)])
+    full = MAD_SCALES[mad_scale]
+    for text, x in ((f"-{full}", -34), ("0", 0), (f"+{full}", 34)):
+        draw_mad_label(surface, text, (centre[0] + x, centre[1] - (4 if x else 18)), 12, (30, 30, 30))
+    draw_mad_label(surface, "GAMMA", (centre[0], centre[1] + 36), 12, (30, 30, 30))
+    a = math.radians(55 * max(-1.05, min(1.05, gamma / full)))
+    pygame.draw.line(surface, (170, 28, 24), (centre[0], centre[1] + 18), (centre[0] + math.sin(a) * 58, centre[1] + 18 - math.cos(a) * 60), 2)
+    pygame.draw.circle(surface, (24, 25, 27), (centre[0], centre[1] + 20), 8)
+
+    draw_mad_knob(surface, (panel.x + 284, panel.y + 128), 32, [str(n) for n in MAD_SCALES], mad_scale, "FULL SCALE", step_mad_scale)
+    draw_mad_knob(surface, (panel.x + 432, panel.y + 128), 32, [name for name, _ in MAD_PAPER_SPEEDS], mad_paper, "CHART SPEED", lambda way: globals().update(mad_paper=max(0, way)))
+    for x, label, name in ((536, "POWER", None), (616, "AUTO MARK", "mad_auto"), (696, "TONE", "mad_tone")):
+        draw_mad_switch(
+            surface, (panel.x + x, panel.y + 122), label, globals()[name] if name else mad_power,
+            (lambda n=name: globals().update({n: not globals()[n]})) if name else toggle_mad_power,
+        )
+    for x, label, colour, lit in (
+        (536, "SET ON", (90, 226, 110), mad_power), (616, "CONTACT", (255, 60, 44), mad_power and now < mad_lamp_until),
+        (696, "MANOEUVRE", (255, 180, 50), mad_power and mad_set.manoeuvring()),
+    ):
+        draw_mad_lamp(surface, (panel.x + x, panel.y + 184), label, colour, lit)
+    draw_mad_push(surface, pygame.Rect(panel.x + 762, panel.y + 62, 154, 52), "MARK", (150, 34, 30), mark_mad_now)
+    draw_mad_push(surface, pygame.Rect(panel.x + 762, panel.y + 126, 154, 30), "CLEAR MARKS", (52, 56, 60), clear_mad_marks)
+    if multiplayer_role != "JOIN":
+        draw_mad_push(surface, pygame.Rect(panel.x + 762, panel.y + 168, 154, 30), "CHEAT ON" if mad_cheat else "CHEAT OFF", (150, 44, 136) if mad_cheat else (52, 56, 60), lambda: globals().update(mad_cheat=not mad_cheat))
+
+
+def draw_mad_chart(surface, frame, now):
+    """Paper coming out from under the pen and moving down."""
+    pygame.draw.rect(surface, (30, 33, 35), frame, border_radius=6)
+    pygame.draw.rect(surface, MAD_PANEL_LIGHT, frame, 2, border_radius=6)
+    paper = pygame.Rect(frame.x + 40, frame.y + 34, frame.width - 80, frame.height - 46)
+    pygame.draw.rect(surface, MAD_PAPER, paper)
+    speed, full = MAD_PAPER_SPEEDS[mad_paper][1], MAD_SCALES[mad_scale]
+    middle, half = paper.centerx, paper.width // 2 - 74
+    chart = list(mad_set.chart)
+    top = now if mad_power else (chart[-1][0] if chart else now)  # the paper stops when the set is off
+    before = surface.get_clip()
+    surface.set_clip(paper)
+    small = cached_sys_font(TAC_FONT, 12)
+    for index in range(-10, 11):
+        x = middle + half * index / 10
+        pygame.draw.line(surface, MAD_PAPER_BOLD if index % 5 == 0 else MAD_PAPER_LINE, (x, paper.y), (x, paper.bottom), 2 if index == 0 else 1)
+    tick = math.floor(top / 5) * 5
+    while (top - tick) * speed < paper.height:
+        y = paper.y + (top - tick) * speed
+        pygame.draw.line(surface, MAD_PAPER_BOLD if tick % 30 == 0 else MAD_PAPER_LINE, (middle - half, y), (middle + half, y))
+        if tick % 30 == 0:
+            surface.blit(small.render(time.strftime("%H:%M:%S", time.gmtime(tick)), True, MAD_PENCIL), (paper.x + 16, y - 6))
+        tick -= 5
+    for x in (paper.x + 8, paper.right - 8):  # sprocket holes move with the paper
+        y = paper.y + (top * speed) % 20 - 20
+        while y < paper.bottom:
+            pygame.draw.circle(surface, (30, 33, 35), (x, int(y)), 4)
+            y += 20
+
+    def trace(column, colour):
+        points = [(middle + half * max(-1.0, min(1.0, row[column] / full)), paper.y + (top - row[0]) * speed) for row in reversed(chart)]
+        run = []
+        for index, point in enumerate(points):
+            if run and point[1] - run[-1][1] > speed:  # it was off for a while
+                if len(run) > 1:
+                    pygame.draw.aalines(surface, colour, False, run)
+                run = []
+            if point[1] > paper.bottom + 20:
+                break
+            run.append(point)
+        if len(run) > 1:
+            pygame.draw.aalines(surface, colour, False, run)
+            if column == 1:
+                pygame.draw.aalines(surface, colour, False, [(x + 1, y) for x, y in run])
+
+    # The second pen draws a straight red line, with a kick for each mark.
+    side = middle + half + 14
+    pygame.draw.line(surface, MAD_RED_INK, (side, paper.y), (side, paper.bottom))
+    for mark in mad_marks:
+        y = paper.y + (top - mark["time"]) * speed
+        if paper.y <= y <= paper.bottom:
+            pygame.draw.line(surface, MAD_PAPER, (side, y - 3), (side, y + 3))
+            pygame.draw.aalines(surface, MAD_RED_INK, False, ((side, y - 3), (side - 11, y), (side, y + 3)))
+            surface.blit(small.render(f"MAD {mark['number']}", True, MAD_RED_INK), (side + 4, y - 6))
+    if mad_cheating():
+        trace(2, (226, 60, 200))
+    trace(1, MAD_INK)
+    surface.set_clip(before)
+    for index, text in ((-1, f"-{full}"), (0, "0"), (1, f"+{full}")):
+        draw_mad_label(surface, text, (middle + half * index, frame.y + 12), 13)
+    draw_mad_label(surface, "GAMMA", (middle + half // 2, frame.y + 12), 12)
+    value = chart[-1][1] if chart and mad_power else 0.0
+    pygame.draw.line(surface, (150, 156, 158), (paper.x, paper.y - 6), (paper.right, paper.y - 6), 4)
+    for x, colour in ((middle + half * max(-1.0, min(1.0, value / full)), MAD_INK), (side, MAD_RED_INK)):
+        pygame.draw.rect(surface, (206, 210, 212), (x - 7, paper.y - 14, 14, 12), border_radius=2)
+        pygame.draw.polygon(surface, colour, ((x - 4, paper.y - 3), (x + 4, paper.y - 3), (x, paper.y + 5)))
+
+
+def draw_mad_cheats(surface, area):
+    """What is really out there, and switches to make it easier."""
+    pygame.draw.rect(surface, TAC_PANEL, area)
+    pygame.draw.rect(surface, MAD_CHEAT_COLOUR, area, 1)
+    small, mono = cached_sys_font(TAC_FONT, 13), cached_sys_font(TAC_FONT, 14)
+    x = area.x + 8
+    for label, wide, action, lit in (
+        ("NO NOISE", 90, lambda: globals().update(mad_cheat_quiet=not mad_cheat_quiet), mad_cheat_quiet),
+        (f"SIGNAL X{mad_cheat_boost:g}", 100, lambda: globals().update(mad_cheat_boost={1.0: 10.0, 10.0: 100.0}.get(mad_cheat_boost, 1.0)), mad_cheat_boost > 1),
+        ("TEST SUB", 90, place_mad_test_sub, mad_test_sub is not None),
+    ):
+        rect = pygame.Rect(x, area.y + 8, wide, 26)
+        hf_draw_button(surface, rect, label, action)
+        if lit:
+            pygame.draw.rect(surface, MAD_CHEAT_COLOUR, rect, 1)
+        x = rect.right + 6
+    if lat is None or aircraft_height_ft() is None:
+        return
+    own, height = (float(lat), float(long)), aircraft_height_ft() * 0.3048
+    way = mad.unit(mad.earth_field(*own))
+    rows = []
+    for thing in mad_things(near=False):
+        if not thing["known"]:
+            continue
+        away = haversine(*own, thing["lat"], thing["lon"]) * 1852
+        down = height + thing["depth"]
+        east, north = mad.metres_between(thing["lat"], thing["lon"], *own)
+        gamma = mad_cheat_boost * mad.anomaly(mad.moment(thing["tonnes"], thing["heading"], way, thing["seed"]), (east, north, down), way) if away < 20000 else 0.0
+        rows.append((away, thing, math.hypot(away, down), gamma, mad.reach_m(thing["tonnes"] * mad_cheat_boost, down)))
+    rows.sort(key=lambda row: row[0])
+    if mad_marks and rows:
+        last = mad_marks[-1]
+        error = min(haversine(last["lat"], last["lon"], row[1]["lat"], row[1]["lon"]) * 1852 for row in rows)
+        surface.blit(small.render(f"MAD {last['number']}  OFF BY {error:.0f} M" if error < 9999 else f"MAD {last['number']}  NOTHING NEAR", True, MAD_CHEAT_COLOUR), (x + 14, area.y + 14))
+    columns = (("CONTACT", 10), ("RANGE", 190), ("BEARING", 300), ("DEPTH", 400), ("SLANT", 490), ("GAMMA", 610), ("MARKS WITHIN", 730))
+    for label, column in columns:
+        surface.blit(small.render(label, True, TAC_DIM), (area.x + column, area.y + 42))
+    for index, (away, thing, slant, gamma, reach) in enumerate(rows[:4]):
+        cells = (
+            thing["name"].upper()[:18] + (" SHIP" if thing["ship"] and thing["name"].upper() != "SHIP" else ""), f"{away:.0f} M" if away < 9999 else f"{away / 1852:.1f} NM",
+            f"{haversine_bearing(*own, thing['lat'], thing['lon']) % 360:03.0f}", f"{thing['depth']:.0f} M", f"{slant:.0f} M" if slant < 9999 else "-",
+            f"{gamma:+.2f}", f"{reach:.0f} M" if reach else "TOO DEEP",
+        )
+        for text, (_, column) in zip(cells, columns):
+            surface.blit(mono.render(text, True, MAD_CHEAT_COLOUR if away < reach else TAC_TEXT), (area.x + column, area.y + 60 + index * 19))
+
+
+def draw_mad_page(surface):
+    hf_buttons.clear()
+    surface.fill(TAC_BG)
+    width, height = surface.get_size()
+    mono = cached_sys_font(TAC_FONT, 15)
+    problem = "NOT FITTED TO SHIPS OR SUBMARINES." if not mad_fitted() else "NO POSITION FROM THE SIMULATOR." if lat is None or aircraft_height_ft() is None else ""
+    if problem:
+        surface.blit(mono.render(problem, True, TAC_AMBER), (24, 60))
+        return
+    now = time.time()
+    panel = pygame.Rect(12, TAC_BAR_H + 8, width - 24, 232)
+    draw_mad_panel(surface, panel, now)
+    bottom = height - TAC_STATUS_H - 8
+    if mad_cheating():
+        draw_mad_cheats(surface, pygame.Rect(12, bottom - 144, width - 24, 144))
+        bottom -= 152
+    draw_mad_chart(surface, pygame.Rect(12, panel.bottom + 8, width - 24, bottom - panel.bottom - 8), now)
+
 
 TOP_BAR_BUTTONS = (
     (radar_orientation_button, 88), (radar_range_button, 72),
@@ -24337,6 +24755,7 @@ while running:
             )
     if display_mode == "MAP":
         draw_visible_contacts_on_map(map_overlay_surface)
+        draw_mad_marks_map(map_overlay_surface)
     current_time_sec = time.time()
 
     if current_time_sec - last_save_time >= SPECTROGRAM_UPDATE_INTERVAL_SEC:
@@ -24359,6 +24778,7 @@ while running:
     update_iuss()
     update_sea_weather()
     update_sea_radar()
+    update_mad()
     update_ir_camera()
     update_spectrogram_listener()
     #draw_contact_menu()
@@ -24393,6 +24813,8 @@ while running:
             draw_iuss_page(map_surf)
         elif display_mode == "SEA RADAR":
             draw_sea_radar_page(map_surf)
+        elif display_mode == "MAD":
+            draw_mad_page(map_surf)
         else:
             draw_map_background(map_surf)
         if display_mode not in HF_MODES:

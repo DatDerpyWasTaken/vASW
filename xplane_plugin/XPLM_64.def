@@ -1,0 +1,25 @@
+LIBRARY XPLM_64.dll
+EXPORTS
+    XPLMDebugString
+    XPLMGetSystemPath
+    XPLMEnableFeature
+    XPLMFindDataRef
+    XPLMGetDatad
+    XPLMGetDataf
+    XPLMGetDatai
+    XPLMSetDatad
+    XPLMSetDataf
+    XPLMSetDatavf
+    XPLMWorldToLocal
+    XPLMLocalToWorld
+    XPLMCreateProbe
+    XPLMDestroyProbe
+    XPLMProbeTerrainXYZ
+    XPLMLoadObjectAsync
+    XPLMUnloadObject
+    XPLMCreateInstance
+    XPLMDestroyInstance
+    XPLMInstanceSetPosition
+    XPLMCreateFlightLoop
+    XPLMDestroyFlightLoop
+    XPLMScheduleFlightLoop

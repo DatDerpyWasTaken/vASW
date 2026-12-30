@@ -30,8 +30,10 @@ BOW_WAKE_FX = "{B10F1A56-394A-44C6-8A02-14BBF85A4B10}"
 MODEL_GUID = "{6f0c2a51-7d3e-4b8e-9a51-2c1d0e5a7b31}"
 
 
-def write_gltf(mesh, folder, name):
-    """A plain glTF 2.0 file and its .bin. Colours only, no textures."""
+def write_gltf(mesh, folder, name, table=geo.MATERIALS, effects=geo.EFFECT_NODES, label="usv", extra=None):
+    """A plain glTF 2.0 file and its .bin. Colours only, no textures.
+
+    extra: more glTF settings for some materials, e.g. {"canopy": {"doubleSided": True}}."""
     blob = bytearray()
     accessors, views, primitives, materials = [], [], [], []
 
@@ -53,14 +55,15 @@ def write_gltf(mesh, folder, name):
 
     lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
     for material, (p, n, uv, tris) in mesh.merged().items():
-        base, metal, rough = geo.MATERIALS[material]
+        base, metal, rough = table[material]
         materials.append({
-            "name": f"usv_{material}",
+            "name": f"{label}_{material}",
             "pbrMetallicRoughness": {
                 "baseColorFactor": [float(base[0]), float(base[1]), float(base[2]), 1.0],
                 "metallicFactor": float(metal),
                 "roughnessFactor": float(rough),
             },
+            **(extra or {}).get(material, {}),
         })
         p = p.astype(np.float32)
         # drop triangles with no area (where panels pinch to a point at the bow)
@@ -82,15 +85,15 @@ def write_gltf(mesh, folder, name):
             "mode": 4,
         })
 
-    nodes = [{"name": "usv_body", "mesh": 0}]
-    for effect, position in geo.EFFECT_NODES.items():
+    nodes = [{"name": f"{label}_body", "mesh": 0}]
+    for effect, position in effects.items():
         nodes.append({"name": effect, "translation": [float(v) for v in position]})
     gltf = {
         "asset": {"version": "2.0", "generator": "vASW usv_model/build_usv.py", "copyright": "vASW"},
         "scene": 0,
         "scenes": [{"name": "Scene", "nodes": list(range(len(nodes)))}],
         "nodes": nodes,
-        "meshes": [{"name": "usv", "primitives": primitives}],
+        "meshes": [{"name": label, "primitives": primitives}],
         "materials": materials,
         "accessors": accessors,
         "bufferViews": views,
@@ -217,11 +220,11 @@ def build(out_dir):
     return root
 
 
-def install(root):
+def install(root, package=PACKAGE):
     sys.path.insert(0, os.path.dirname(HERE))
     done = []
     for community in community_dirs():
-        target = os.path.join(community, PACKAGE)
+        target = os.path.join(community, package)
         if os.path.isdir(target):
             shutil.rmtree(target)
         shutil.copytree(root, target)

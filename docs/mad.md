@@ -40,7 +40,7 @@ Twice as far away gives an eighth of the signal, so height and depth matter a lo
 
 ## Cheat Mode
 
-**CHEAT** turns the button purple and shows:
+**CHEAT** asks for a password, once each time vASW is started. Then the button turns purple and shows:
 
 - every submarine on the MAP and RADAR, with its depth and a ring where the MAD would mark it
 - a table of the nearest contacts: range, bearing, depth, slant range, gamma now, and the range they'd be marked from

@@ -1,0 +1,123 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "vASW usv_model/build_usv.py",
+  "copyright": "vASW"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "name": "Scene",
+   "nodes": [
+    0
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "sonobuoy_body",
+   "mesh": 0
+  }
+ ],
+ "meshes": [
+  {
+   "name": "sonobuoy",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "TEXCOORD_0": 2
+     },
+     "indices": 3,
+     "material": 0,
+     "mode": 4
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "sonobuoy_canopy",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.6,
+     0.6,
+     0.57,
+     1.0
+    ],
+    "metallicFactor": 0.0,
+    "roughnessFactor": 0.85
+   },
+   "doubleSided": true
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 25,
+   "type": "VEC3",
+   "min": [
+    -0.36000001430511475,
+    -0.022961270064115524,
+    -0.36000001430511475
+   ],
+   "max": [
+    0.36000001430511475,
+    0.06841185688972473,
+    0.36000001430511475
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5126,
+   "count": 25,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 25,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5123,
+   "count": 96,
+   "type": "SCALAR"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 300,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 300,
+   "byteLength": 300,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 600,
+   "byteLength": 200,
+   "target": 34962
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 800,
+   "byteLength": 192,
+   "target": 34963
+  }
+ ],
+ "buffers": [
+  {
+   "byteLength": 992,
+   "uri": "vasw-sonobuoy-canopy_LOD2.bin"
+  }
+ ]
+}

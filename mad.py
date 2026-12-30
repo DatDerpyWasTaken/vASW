@@ -3,6 +3,8 @@
 Everything is worked out from the earth's field, the steel nearby and the way the aircraft is flown.
 Only the sums are here; vASW.py draws the chart. See docs/mad.md. One gamma is one nanotesla.
 """
+import hashlib
+import hmac
 import math
 import random
 from collections import deque
@@ -32,6 +34,14 @@ STEADY_TURN, STEADY_CLIMB = 1.0, 5.0  # degrees and metres a second: marks are h
 REARM_S = 8.0
 LEAST_SPEED = 15.0  # metres a second
 GATHER_S = 0.15  # how long to wait for the rest of a new position
+
+# The cheat mode's password. Only a slow hash of it is kept here, because the code is public.
+PASSWORD_SALT = bytes.fromhex("c4ff8423974e5556b3b740adb186ecf0")
+PASSWORD_HASH = bytes.fromhex("8d5514b05c5b6972e590004731e086561401c98bd38294922be46b5c3654697e")
+
+
+def password_fits(text):
+    return hmac.compare_digest(hashlib.pbkdf2_hmac("sha256", text.strip().encode("utf-8"), PASSWORD_SALT, 300000), PASSWORD_HASH)
 
 
 def globe(lat, lon):

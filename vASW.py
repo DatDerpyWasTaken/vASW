@@ -8,6 +8,11 @@ if "--ir-camera" in sys.argv[1:]:  # vASW starts itself again to show the camera
     ir_camera.main(int(sys.argv[sys.argv.index("--ir-camera") + 1]))
     sys.exit()
 
+if "--sonobuoy-drops" in sys.argv[1:]:  # and again to show falling sonobuoys in MSFS
+    import sonobuoy_drop
+    sonobuoy_drop.main(int(sys.argv[sys.argv.index("--sonobuoy-drops") + 1]))
+    sys.exit()
+
 DEDICATED_HOST_MODE = any(arg.lower() in ("--dedicated-host", "--host-server", "--server") for arg in sys.argv[1:])
 if DEDICATED_HOST_MODE:
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -25,11 +30,8 @@ from threading import Timer, Thread, Lock
 import time
 import pygame_gui
 from SimConnect import *
-import pyscroll
-import pyscroll.data
-from pyscroll.group import PyscrollGroup
-from pytmx.util_pygame import load_pygame
 import mad
+import sea_chart
 import functools
 import json
 import traceback
@@ -47,10 +49,16 @@ import iuss
 import possub
 import shipping_noise
 import sea_radar
+import sonobuoy_drop
 import coast
 import ship_models
 import wind_farms
 import web_relay
+import tactical_feed
+import p8_link
+import multicrew
+import xplane_link
+import xplane_ships
 import pyaudio
 from queue import Queue
 import re
@@ -178,14 +186,13 @@ host_civilian_traffic_generated_origins = set()
 aishub_last_fetch_at = 0.0
 aishub_last_error = ""
 aishub_disabled_notice_shown = False
-XPLANE_SHIP_EXPORT_FILE = "xplane_ships.json"
-XPLANE_UDP_HOST = "127.0.0.1"
+XPLANE_UDP_HOST = "127.0.0.1"  # X-Plane's own port, for the weather
 XPLANE_UDP_PORT = 49000
-XPLANE_MULTIPLAYER_SHIP_SLOTS = 19
-xplane_ship_last_export = 0.0
-xplane_ship_export_interval = 0.0
-xplane_ship_udp_socket = None
-xplane_ship_warning_shown = False
+xplane_sim = xplane_link.Link()  # the vASW plugin inside X-Plane
+xplane_fleet = xplane_ships.Fleet()  # every ship installed in X-Plane
+xplane_ship_number = 0
+XPLANE_PLUGIN = os.path.join("Resources", "plugins", "vASW", "win_x64", "vASW.xpl")
+xplane_plugin_check = {"time": -1e9, "installed": True, "told": False}
 ship_position_definition = None
 ship_waypoint_definition = None
 ship_motion_definition = None
@@ -230,7 +237,7 @@ SERVER_CONTACT_AUTOSAVE_SECONDS = 300.0
 MULTIPLAYER_ID = str(uuid.uuid4())
 MULTIPLAYER_CALLSIGN = os.environ.get("COMPUTERNAME", "AIRCRAFT")[:12]
 MULTIPLAYER_AIRCRAFT_TYPE = "P8"
-MULTIPLAYER_AIRCRAFT_TYPES = ["P8", "P3", "C130", "C30J", "A400", "B350", "EH10", "H60", "SH60", "NH90", "AW139", "SK HAS5", "SK HAS6"]
+MULTIPLAYER_AIRCRAFT_TYPES = ["P8", "P3", "C130", "C30J", "A400", "B350", "EH10", "EH10ASAC", "H60", "SH60", "NH90", "AW139", "SK HAS5", "SK HAS6"]
 MULTIPLAYER_PLAYER_TYPES = ["Aircraft", "Ship", "Submarine"]
 MULTIPLAYER_TEAMS = ["BLUFOR", "REDFOR", "Neutral"]
 CONTACT_TEAM_OPTIONS = ["BLUFOR", "REDFOR", "Neutral"]
@@ -262,6 +269,11 @@ multiplayer_last_state_broadcast = 0.0
 multiplayer_last_contact_contribution = 0.0
 multiplayer_host_seen = None
 multiplayer_peers = {}
+multi_crew_on = False
+own_position_live = False  # our own simulator (not a crewmate) says where we are
+crew_position = None  # multicrew.Follow, while we go by a crewmate's position
+crew_launches = []  # when we launched sonobuoys out of a crewmate's aircraft
+crew_stores_seen = None  # (player, sonobuoys left) as last told
 multiplayer_recently_lost_peers = {}
 multiplayer_channel_assignments = {}
 multiplayer_contact_password = ""
@@ -743,6 +755,8 @@ def compact_model_options(selected_model="Auto"):
 
 
 def model_options_for_contact(internal_type, internal_class, model_library=MODEL_LIBRARY_AUTO):
+    if xplane == 1:
+        return ["Auto"] + [xplane_ships.PREFIX + title for title in xplane_fleet.options(internal_class)]
     model_library = normalize_model_library(model_library)
     options = ["Auto"]
     if model_library != MODEL_LIBRARY_SEAFRONT:
@@ -773,7 +787,7 @@ def model_options_for_contact(internal_type, internal_class, model_library=MODEL
 
 def resolve_gaist_model_title(model_title):
     model_title = str(model_title or "").strip()
-    if not model_title or model_title == "Auto" or model_title.startswith("REPLACE_WITH_"):
+    if not model_title or model_title == "Auto" or model_title.startswith(("REPLACE_WITH_", xplane_ships.PREFIX)):
         return ""
     missionhub_map = gaist_model_config.get("miltech_missionhub_models", {})
     if isinstance(missionhub_map, dict):
@@ -793,9 +807,11 @@ except (OSError, ValueError):
     pass
 
 
-def ship_model_override_key(contact):
+def ship_model_override_key(contact, in_xplane=None):
+    """MSFS and X-Plane have different models, so each has its own picks."""
     ship_id = getattr(contact, "website_ship_id", "")
-    return f"web:{ship_id}" if ship_id else f"name:{getattr(contact, 'name', '')}"
+    key = f"web:{ship_id}" if ship_id else f"name:{getattr(contact, 'name', '')}"
+    return f"xplane:{key}" if (xplane == 1 if in_xplane is None else in_xplane) else key
 
 
 # Picks for ships that share a name (or have none), so one pick can't change
@@ -803,20 +819,21 @@ def ship_model_override_key(contact):
 ship_model_session_picks = {}
 
 
-def ship_model_pick(contact):
-    """The model this player picked for the ship, or ""."""
+def ship_model_pick(contact, in_xplane=None):
+    """The model this player picked for the ship in the simulator in use, or ""."""
+    in_xplane = xplane == 1 if in_xplane is None else in_xplane
     if ship_model_session_picks:
-        pick = ship_model_session_picks.get((contact.track_number, getattr(contact, "name", "")))
+        pick = ship_model_session_picks.get((contact.track_number, getattr(contact, "name", ""), in_xplane))
         if pick is not None:
             return "" if pick == "Auto" else pick
-    return ship_model_overrides.get(ship_model_override_key(contact), "")
+    return ship_model_overrides.get(ship_model_override_key(contact, in_xplane), "")
 
 
 def set_ship_model_override(contact, title):
     """Use this model for the ship ("" or "Auto" goes back to automatic)."""
     key = ship_model_override_key(contact)
-    session_key = (contact.track_number, getattr(contact, "name", ""))
-    if key == "name:" or any(other is not contact and ship_model_override_key(other) == key for other in contacts):
+    session_key = (contact.track_number, getattr(contact, "name", ""), xplane == 1)
+    if key in ("name:", "xplane:name:") or any(other is not contact and ship_model_override_key(other) == key for other in contacts):
         ship_model_session_picks[session_key] = title or "Auto"
         remove_injected_ship(contact.track_number)
         return
@@ -860,6 +877,21 @@ def usv_package_installed():
     return usv_package_check["installed"]
 
 
+SONOBUOY_PACKAGE = "vasw-sonobuoy"
+sonobuoy_package_check = {"time": -1e9, "installed": False, "told": False}
+
+
+def sonobuoy_package_installed():
+    """Is the sonobuoy package in an MSFS Community folder? Checked at most every 30 s."""
+    now = time.time()
+    if now - sonobuoy_package_check["time"] > 30.0:
+        sonobuoy_package_check["time"] = now
+        sonobuoy_package_check["installed"] = any(
+            os.path.isfile(os.path.join(community, SONOBUOY_PACKAGE, "layout.json")) for community in msfs_community_dirs()
+        )
+    return sonobuoy_package_check["installed"]
+
+
 def usv_model_fallback(model_title):
     """Use the normal surface ship model when the drone boat isn't installed in MSFS."""
     if model_title != USV_MODEL_TITLE or usv_package_installed():
@@ -872,7 +904,7 @@ def usv_model_fallback(model_title):
 
 
 def gaist_model_title_for_contact(contact):
-    override = resolve_gaist_model_title(ship_model_pick(contact))
+    override = resolve_gaist_model_title(ship_model_pick(contact, False))
     if override:
         return override
     explicit_model = resolve_gaist_model_title(getattr(contact, "gaist_model_title", ""))
@@ -882,11 +914,13 @@ def gaist_model_title_for_contact(contact):
     contact_class = getattr(contact, "internal_class", "Unknown")
     model_library = normalize_model_library(getattr(contact, "model_library", MODEL_LIBRARY_AUTO))
     if contact_type == "Surface-Ship" and contact_class == "Civilian":
-        if not getattr(contact, "gaist_model_title", ""):
-            contact.gaist_model_title = random_gaist_civilian_model_title(
+        model_title = str(getattr(contact, "gaist_model_title", "") or "")
+        if not model_title or model_title.startswith(xplane_ships.PREFIX):
+            # An X-Plane title is kept on the contact, for when that simulator is in use again.
+            keep, model_title = model_title, random_gaist_civilian_model_title(
                 model_library, seed=int(getattr(contact, "track_number", 0) or 0)
             )
-        model_title = contact.gaist_model_title
+            contact.gaist_model_title = keep or model_title
     else:
         model_title = ""
         if model_library not in (MODEL_LIBRARY_SEAFRONT,):
@@ -903,6 +937,24 @@ def gaist_model_title_for_contact(contact):
             model_title = random.choice(library_titles) if library_titles else ""
 
     return resolve_gaist_model_title(model_title)
+
+
+def xplane_model_for_contact(contact):
+    """The X-Plane ship for this contact, or None. A pick that isn't installed has no parts."""
+    pick = ship_model_pick(contact, True)
+    if pick:
+        return xplane_fleet.find(pick) or xplane_ships.Model(pick, "", (), True)
+    explicit = str(getattr(contact, "gaist_model_title", "") or "")
+    model = xplane_fleet.find(explicit) if explicit.startswith(xplane_ships.PREFIX) else None
+    return model or xplane_fleet.find(xplane_fleet.choose(radar_ship_kind(contact, ""), int(getattr(contact, "track_number", 0) or 0)))
+
+
+def sim_model_title(contact):
+    """The title of the ship's model in the simulator in use, or ""."""
+    if xplane != 1:
+        return gaist_model_title_for_contact(contact)
+    model = xplane_model_for_contact(contact)
+    return model.title if model else ""
 
 
 def is_dicass_ping_contact(contact):
@@ -1117,6 +1169,8 @@ def clear_contact_deck_lock(contact):
 
 
 def set_aircraft_deck_position(altitude_ft, target_lat, target_lon, speed_kts, heading_deg, track_number="?"):
+    if xplane == 1:
+        return xplane_sim.move_aircraft(target_lat, target_lon, altitude_ft, heading_deg, speed_kts), "airborne"
     attempts = (
         (1, "ground"),
         (0, "airborne"),
@@ -1262,10 +1316,7 @@ def force_ship_deck_lock(contact):
 
 def spawn_aircraft_aft_of_ship(contact):
     global lat, long, hdg
-    if xplane != 0:
-        print("Ship aft spawn is only available in MSFS mode")
-        return False
-    if not ensure_msfs_connection():
+    if not (xplane_sim.live() if xplane == 1 else ensure_msfs_connection()):
         print("Ship aft spawn unavailable: simulator connection unavailable")
         return False
     if contact is None:
@@ -1303,7 +1354,7 @@ def spawn_aircraft_aft_of_ship(contact):
         long = target_lon
         hdg = ship_heading
         print(
-            f"MSFS spawned aircraft aft of ship track {getattr(contact, 'track_number', '?')} "
+            f"Moved the aircraft aft of ship track {getattr(contact, 'track_number', '?')} "
             f"({snap_mode}, {abs(ship_spawn_aft_forward_nm) * 6076.12:.0f} ft aft)"
         )
         return True
@@ -1867,6 +1918,9 @@ def update_msfs_splashes():
 def remove_injected_ship(track_number):
     if track_number not in ship_injections:
         return  # nothing in the sim, so no need to connect to it
+    if xplane == 1:
+        ship_injections.pop(track_number, None)  # it is left out of the next list
+        return
     if not ensure_msfs_connection():
         return
 
@@ -1884,6 +1938,7 @@ def remove_injected_ship(track_number):
 def remove_all_injected_ships():
     for track_number in list(ship_injections.keys()):
         remove_injected_ship(track_number)
+    xplane_sim.clear_ships()
 
 
 def contact_is_msfs_ship_candidate(contact):
@@ -1964,118 +2019,99 @@ def update_msfs_ship_injections():
             remove_injected_ship(track_number)
 
 
-def contact_is_xplane_ship_candidate(contact):
-    return (
-        getattr(contact, "internal_type", "") == "Surface-Ship" and
-        injector_allows(contact) and
-        bool(gaist_model_title_for_contact(contact)) and
-        not is_dicass_ping_contact(contact)
-    )
+def update_xplane_link():
+    """Main loop, in X-Plane mode: talk to the plugin, and know which ships are installed."""
+    if DEDICATED_HOST_MODE:
+        return
+    xplane_sim.update()
+    root = xplane_sim.root if xplane_sim.live() else ""
+    if not xplane_fleet.scanning and (not xplane_fleet.scanned or (root and root != xplane_fleet.wanted)):
+        xplane_fleet.scan(root)
 
 
-def xplane_ship_payload_for_contact(contact):
-    return {
-        "track": int(getattr(contact, "track_number", 0) or 0),
-        "name": str(getattr(contact, "name", "SHIP")),
-        "type": str(getattr(contact, "internal_type", "Surface-Ship")),
-        "class": str(getattr(contact, "internal_class", "Unknown")),
-        "model": gaist_model_title_for_contact(contact),
-        "lat": float(getattr(contact, "contact_lat", 0.0) or 0.0),
-        "lon": float(getattr(contact, "contact_long", 0.0) or 0.0),
-        "alt_m": 0.0,
-        "heading": float(getattr(contact, "bearing", 0.0) or 0.0) % 360,
-        "speed_kt": float(getattr(contact, "speed", 0.0) or 0.0),
-        "broadcasting": bool(getattr(contact, "broadcasting", False))
-    }
+def xplane_plugin_installed():
+    """Is the vASW plugin in the X-Plane folder? Checked at most every 10 s."""
+    now = time.time()
+    if xplane_fleet.scanned and now - xplane_plugin_check["time"] > 10.0:
+        xplane_plugin_check["time"] = now
+        xplane_plugin_check["installed"] = not xplane_fleet.root or os.path.isfile(os.path.join(xplane_fleet.root, XPLANE_PLUGIN))
+    return xplane_sim.live() or xplane_plugin_check["installed"]
 
 
-def xplane_ship_payloads():
-    return [
-        xplane_ship_payload_for_contact(contact)
-        for contact in contacts
-        if contact_is_xplane_ship_candidate(contact)
-    ]
-
-
-def write_xplane_ship_export(payloads):
-    data = {
-        "enabled": bool(ship_injection_enabled and xplane == 1),
-        "updated_utc": datetime.datetime.utcnow().isoformat(timespec="milliseconds") + "Z",
-        "source": "vASW",
-        "ships": payloads
-    }
-    temp_path = XPLANE_SHIP_EXPORT_FILE + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(temp_path, XPLANE_SHIP_EXPORT_FILE)
-
-
-def ensure_xplane_ship_udp_socket():
-    global xplane_ship_udp_socket
-    if xplane_ship_udp_socket is None:
-        xplane_ship_udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    return xplane_ship_udp_socket
-
-
-def send_xplane_dref(dataref, value):
-    sock = ensure_xplane_ship_udp_socket()
-    encoded_name = dataref.encode("utf-8")[:499]
-    packet = b"DREF\0" + struct.pack("<f", float(value)) + encoded_name + (b"\0" * (500 - len(encoded_name)))
-    sock.sendto(packet, (XPLANE_UDP_HOST, XPLANE_UDP_PORT))
-
-
-def update_xplane_multiplayer_ship_slots(payloads):
-    # Uses X-Plane's writable multiplayer-position datarefs as a lightweight
-    # visual bridge. A proper X-Plane plugin can read xplane_ships.json for
-    # actual ship OBJ placement; these slots at least make targets visible.
-    for slot in range(1, XPLANE_MULTIPLAYER_SHIP_SLOTS + 1):
-        if slot <= len(payloads):
-            ship = payloads[slot - 1]
-            send_xplane_dref(f"sim/multiplayer/position/plane{slot}_lat", ship["lat"])
-            send_xplane_dref(f"sim/multiplayer/position/plane{slot}_lon", ship["lon"])
-            send_xplane_dref(f"sim/multiplayer/position/plane{slot}_el", max(0.0, ship.get("alt_m", 0.0)))
-            send_xplane_dref(f"sim/multiplayer/position/plane{slot}_psi", ship["heading"])
-            send_xplane_dref(f"sim/multiplayer/position/plane{slot}_the", 0.0)
-            send_xplane_dref(f"sim/multiplayer/position/plane{slot}_phi", 0.0)
-        else:
-            # Move unused slots far below sea level so stale targets vanish.
-            send_xplane_dref(f"sim/multiplayer/position/plane{slot}_el", -10000.0)
-
-
-def clear_xplane_ship_export():
-    global xplane_ship_last_export
-    xplane_ship_last_export = 0.0
-    try:
-        write_xplane_ship_export([])
-        update_xplane_multiplayer_ship_slots([])
-    except OSError as exc:
-        print(f"X-Plane ship bridge clear failed: {exc}")
-    except Exception as exc:
-        print(f"X-Plane ship UDP clear failed: {exc}")
+def track_over_ground(contact):
+    """(course, knots) over the ground."""
+    return float(getattr(contact, "bearing", 0) or 0) % 360.0, ship_sim_speed_kts(contact)
 
 
 def update_xplane_ship_injections():
-    global xplane_ship_last_export, xplane_ship_warning_shown
-    if not ship_injection_enabled or xplane != 1:
+    """Keep the ships in X-Plane the same as ours. The plugin draws them and moves them between updates."""
+    global xplane_ship_number
+    if not ship_injection_enabled or xplane != 1 or DEDICATED_HOST_MODE:
         return
+    if not xplane_plugin_installed() and not xplane_plugin_check["told"]:
+        xplane_plugin_check["told"] = True
+        notify(f"vASW plugin not found in {os.path.join(xplane_fleet.root, 'Resources', 'plugins')}", "warn")
+
+    ships, active = [], set()
+    for contact in contacts:
+        track = getattr(contact, "track_number", None)
+        if (
+            getattr(contact, "internal_type", "") != "Surface-Ship" or not injector_allows(contact)
+            or is_dicass_ping_contact(contact) or track in active
+        ):
+            continue
+        model = xplane_model_for_contact(contact)
+        if model is None or (not model.parts and not xplane_fleet.scanned):
+            continue
+        active.add(track)
+        injection = ship_injections.get(track)
+        if injection is None or injection["model_title"] != model.title or injection["parts"] != model.parts:
+            # A new number each time, so the plugin loads the model afresh.
+            xplane_ship_number += 1
+            injection = ship_injections[track] = {
+                "track_number": track, "id": f"{track}.{xplane_ship_number}", "model_title": model.title, "parts": model.parts,
+                "object_id": None, "failed": not model.parts,
+            }
+        shape = xplane_fleet.shape(model) if model.parts else None
+        if shape is None:  # not installed, or still being measured
+            continue
+        ships.append((
+            injection["id"], float(contact.contact_lat), (float(contact.contact_long) + 180.0) % 360.0 - 180.0,
+            float(getattr(contact, "bearing", 0) or 0), *track_over_ground(contact), shape, model.parts
+        ))
+        state = xplane_sim.states.get(injection["id"])
+        injection["object_id"] = injection["id"] if state == "D" else None
+        injection["failed"] = state == "F"
+    for track in [track for track in ship_injections if track not in active]:
+        ship_injections.pop(track)
+    xplane_sim.send_ships(ships)
+
+
+def read_xplane_position():
+    """Own position in X-Plane: from the plugin, or from another program that keeps aircraft_position.json up to date."""
+    global lat, long, alt, hdg, plane_altitude_ft, aircraft_groundspeed_kt, last_xplane_read_time, last_xplane_data
+    if xplane_sim.live() and xplane_sim.position is not None:
+        place = xplane_sim.position
+        lat, long, hdg = place["lat"], place["lon"], place["heading"]
+        alt, plane_altitude_ft, aircraft_groundspeed_kt = place["indicated_ft"], place["height_ft"], place["knots"]
+        return True
     now = time.time()
-    if xplane_ship_export_interval > 0 and now - xplane_ship_last_export < xplane_ship_export_interval:
-        return
-    xplane_ship_last_export = now
-
-    payloads = xplane_ship_payloads()
-    try:
-        write_xplane_ship_export(payloads)
-    except OSError as exc:
-        print(f"X-Plane ship export failed: {exc}")
-        return
-
-    try:
-        update_xplane_multiplayer_ship_slots(payloads[:XPLANE_MULTIPLAYER_SHIP_SLOTS])
-    except Exception as exc:
-        if not xplane_ship_warning_shown:
-            print(f"X-Plane multiplayer ship UDP failed: {exc}")
-            xplane_ship_warning_shown = True
+    if now - last_xplane_read_time >= xplane_read_interval:
+        last_xplane_read_time = now
+        try:
+            if now - os.path.getmtime(json_path) > XPLANE_FILE_FRESH_SECONDS and not DEDICATED_HOST_MODE:
+                last_xplane_data = None
+            else:
+                with open(json_path, "r") as f:
+                    data = json.load(f)
+                last_xplane_data = {key: float(data[key]) for key in ("latitude", "longitude", "altitude_ft", "heading_true")}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # it may be being written at this moment: keep the last good position
+    if last_xplane_data is None:
+        return False
+    lat, long, hdg = last_xplane_data["latitude"], last_xplane_data["longitude"], last_xplane_data["heading_true"]
+    alt = plane_altitude_ft = last_xplane_data["altitude_ft"]
+    return True
 
 
 def update_ship_injections():
@@ -2252,8 +2288,6 @@ def apply_pending_canvas_resize():
     map_surf = pygame.Surface(map_size).convert()
     map_surface = pygame.Surface(map_size).convert()
     map_overlay_surface = pygame.Surface(map_size, pygame.SRCALPHA)
-    map_layer.set_size(map_size)
-    map_group.center((map_centre_x, map_centre_y))
     manager.set_window_resolution((canvas_width, canvas_height))
     layout_menu_widgets()
     layout_game_bars()
@@ -2766,6 +2800,7 @@ model_browser_next_rect = pygame.Rect((0, 0), (0, 0))
 model_browser_font_cache = {}
 model_browser_text_cache = {}
 model_browser_title_category_cache = {}
+model_browser_xplane_models = None
 
 
 def model_browser_font(size, bold=False):
@@ -2786,6 +2821,8 @@ def model_browser_title_category(title):
     """Classify asset titles for quick browsing when add-ons provide no metadata."""
     if title in model_browser_title_category_cache:
         return model_browser_title_category_cache[title]
+    if title.startswith(xplane_ships.PREFIX):
+        return model_browser_title_category_cache.setdefault(title, xplane_ships.category(title))
     value = title.casefold()
     military_terms = ("carrier", "destroyer", "frigate", "corvette", "navy", "naval", "warship", "patrol", "uscg", "coastguard", "coast guard", "submarine", "lhd", "lpd", "amphib", "hms", "uss", "fns", "rfa")
     if any(term in value for term in military_terms):
@@ -2872,9 +2909,12 @@ def draw_model_browser_overlay(surface):
     """Draw the responsive, native pygame asset browser on the internal canvas."""
     global model_browser_hit_rects, model_browser_library_rects
     global model_browser_group_rects, model_browser_category_rects
-    global model_browser_close_rect, model_browser_previous_rect, model_browser_next_rect
+    global model_browser_close_rect, model_browser_previous_rect, model_browser_next_rect, model_browser_xplane_models
     if not model_browser_visible:
         return
+    if xplane == 1 and model_browser_xplane_models is not xplane_fleet.models:
+        model_browser_xplane_models = xplane_fleet.models  # the ships have just been read
+        refresh_native_model_browser()
 
     panel = MODEL_BROWSER_RECT
     pygame.draw.rect(surface, (5, 5, 10), panel)
@@ -2891,7 +2931,7 @@ def draw_model_browser_overlay(surface):
     model_browser_library_rects = []
     library_y = panel.y + 64
     library_width = 154
-    for index, library in enumerate(MODEL_LIBRARY_OPTIONS):
+    for index, library in enumerate(MODEL_LIBRARY_OPTIONS if xplane == 0 else ()):
         rect = pygame.Rect((panel.x + 20 + index * (library_width + 7), library_y), (library_width, 30))
         model_browser_library_rects.append((rect, library))
         selected = library == model_browser_library
@@ -3229,7 +3269,6 @@ class ContactDefineRow:
             text="+ ADD",
             manager=manager,
             container=self.row_panel,
-            tool_tip_text="Create this contact and open a new card"
         )
         self.delete_contact_button = pygame_gui.elements.UIButton(
             relative_rect=pygame.Rect((X2 + 104, action_y), (96, INPUT_H)),
@@ -3304,7 +3343,8 @@ class ContactDefineRow:
             self.internal_class_entered,
             self.selected_model_library
         )
-        if selected_model not in options:
+        # A title for the other simulator is kept, so changing simulator loses nothing.
+        if selected_model not in options and xplane == 0 and not str(selected_model).startswith(xplane_ships.PREFIX):
             selected_model = "Auto"
         self.selected_model = selected_model
         if selected_model == "Auto":
@@ -3557,7 +3597,6 @@ simulator_button = pygame_gui.elements.UIButton(
     text="X-Plane" if xplane == 1 else "MSFS",
     manager=manager,
     object_id=MENU_BUTTON_ID,
-    tool_tip_text="Simulator to connect to. Click to switch."
 )
 
 menu_injector_button = pygame_gui.elements.UIButton(
@@ -3565,7 +3604,6 @@ menu_injector_button = pygame_gui.elements.UIButton(
     text="SHIP INJECTOR",
     manager=manager,
     object_id=MENU_BUTTON_ID,
-    tool_tip_text="Small window that only puts ships into your simulator."
 )
 menu_field_labels.append(menu_injector_button)  # shown and hidden with the menu
 
@@ -3587,7 +3625,6 @@ crash_recovery_button = pygame_gui.elements.UIButton(
     text="RECOVER LAST SESSION",
     manager=manager,
     object_id=MENU_BUTTON_ID,
-    tool_tip_text="Restore the most recent automatic crash-recovery snapshot."
 )
 
 # Traffic panel
@@ -3597,14 +3634,12 @@ ship_source_website_button = pygame_gui.elements.UIButton(
     text="WEBSITE (SERVER)",
     manager=manager,
     object_id=MENU_BUTTON_ID,
-    tool_tip_text="Surface ships come only from the modvirtual.net map. Local surface ships and civilian traffic are locked."
 )
 ship_source_local_button = pygame_gui.elements.UIButton(
     relative_rect=menu_slot(MENU_TRAFFIC_RECT, 1, 0),
     text="LOCAL (OWN SHIPS)",
     manager=manager,
     object_id=MENU_BUTTON_ID,
-    tool_tip_text="Ignore the website. Add your own ships with the contact cards and civilian traffic."
 )
 civilian_lat_label = make_menu_label("CIV TRAFFIC LATITUDE", lambda: menu_label_pos(MENU_TRAFFIC_RECT, 0, 1))
 civilian_lat_entry = pygame_gui.elements.UITextEntryLine(
@@ -3643,10 +3678,17 @@ multiplayer_role_dropdown = pygame_gui.elements.UIDropDownMenu(
 )
 make_menu_label("CALLSIGN", lambda: menu_label_pos(MENU_MULTIPLAYER_RECT, 1, 0, 3))
 multiplayer_callsign_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=menu_slot(MENU_MULTIPLAYER_RECT, 1, 0, 3, span=2),
+    relative_rect=menu_slot(MENU_MULTIPLAYER_RECT, 1, 0, 3),
     manager=manager
 )
 multiplayer_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
+make_menu_label("MULTI-CREW", lambda: menu_label_pos(MENU_MULTIPLAYER_RECT, 2, 0, 3))
+multiplayer_crew_dropdown = pygame_gui.elements.UIDropDownMenu(
+    options_list=["OFF", "ON"],
+    starting_option="OFF",
+    relative_rect=menu_slot(MENU_MULTIPLAYER_RECT, 2, 0, 3),
+    manager=manager
+)
 make_menu_label("PLATFORM", lambda: menu_label_pos(MENU_MULTIPLAYER_RECT, 0, 1, 3))
 multiplayer_player_type_dropdown = pygame_gui.elements.UIDropDownMenu(
     options_list=MULTIPLAYER_PLAYER_TYPES,
@@ -3708,6 +3750,7 @@ register_ui_element(civilian_lon_label, civilian_lon_label.relative_rect)
 register_ui_element(civilian_lon_entry, civilian_lon_entry.relative_rect)
 register_ui_element(multiplayer_role_dropdown, multiplayer_role_dropdown.relative_rect)
 register_ui_element(multiplayer_callsign_entry, multiplayer_callsign_entry.relative_rect)
+register_ui_element(multiplayer_crew_dropdown, multiplayer_crew_dropdown.relative_rect)
 register_ui_element(multiplayer_aircraft_dropdown, multiplayer_aircraft_dropdown.relative_rect)
 register_ui_element(multiplayer_player_type_dropdown, multiplayer_player_type_dropdown.relative_rect)
 register_ui_element(multiplayer_team_dropdown, multiplayer_team_dropdown.relative_rect)
@@ -3731,7 +3774,8 @@ MENU_PLACEMENTS = [
     (civilian_traffic_button, lambda: menu_slot(MENU_TRAFFIC_RECT, 0, 2, height=40)),
     (whale_traffic_button, lambda: menu_slot(MENU_TRAFFIC_RECT, 1, 2, height=40)),
     (multiplayer_role_dropdown, lambda: menu_slot(MENU_MULTIPLAYER_RECT, 0, 0, 3)),
-    (multiplayer_callsign_entry, lambda: menu_slot(MENU_MULTIPLAYER_RECT, 1, 0, 3, span=2)),
+    (multiplayer_callsign_entry, lambda: menu_slot(MENU_MULTIPLAYER_RECT, 1, 0, 3)),
+    (multiplayer_crew_dropdown, lambda: menu_slot(MENU_MULTIPLAYER_RECT, 2, 0, 3)),
     (multiplayer_player_type_dropdown, lambda: menu_slot(MENU_MULTIPLAYER_RECT, 0, 1, 3)),
     (multiplayer_team_dropdown, lambda: menu_slot(MENU_MULTIPLAYER_RECT, 2, 1, 3)),
     (multiplayer_password_entry, lambda: menu_slot(MENU_MULTIPLAYER_RECT, 0, 2, 3)),
@@ -3858,8 +3902,8 @@ def sync_display_mode_control_visibility():
     if "in_menu" in globals() and in_menu:
         return
     radar_controls_visible = display_mode in ("RADAR", "SEA RADAR")
-    for element in (radar_orientation_button, radar_range_button):
-        if radar_controls_visible:
+    for element, shown in ((radar_orientation_button, radar_controls_visible), (radar_range_button, display_mode == "RADAR")):
+        if shown:
             element.show()
         else:
             element.hide()
@@ -3964,6 +4008,11 @@ settings_aircraft_dropdown = pygame_gui.elements.UIDropDownMenu(
     relative_rect=scale_rect(pygame.Rect((1640, 242), (120, 28)), screen),
     manager=manager
 )
+settings_crew_button = pygame_gui.elements.UIButton(
+    relative_rect=scale_rect(pygame.Rect((1770, 166), (126, 28)), screen),
+    text="MULTI-CREW OFF",
+    manager=manager
+)
 settings_version_label = pygame_gui.elements.UILabel(
     relative_rect=scale_rect(pygame.Rect((1770, 204), (126, 28)), screen),
     text=f"v{APP_VERSION}",
@@ -3978,7 +4027,6 @@ settings_update_button = pygame_gui.elements.UIButton(
     relative_rect=scale_rect(pygame.Rect((1524, 320), (116, 28)), screen),
     text="UPDATE",
     manager=manager,
-    tool_tip_text="Check GitHub Releases and install the latest vASW build."
 )
 settings_update_status_label = pygame_gui.elements.UILabel(
     relative_rect=scale_rect(pygame.Rect((1650, 320), (246, 28)), screen),
@@ -4000,7 +4048,6 @@ settings_injector_button = pygame_gui.elements.UIButton(
     relative_rect=scale_rect(pygame.Rect((1524, 360), (372, 30)), screen),
     text="OPEN SHIP INJECTOR",
     manager=manager,
-    tool_tip_text="Small window that only puts ships into your simulator."
 )
 register_ui_element(settings_injector_button, pygame.Rect((1524, 360), (372, 30)))
 # Website tokens: typed here, hidden, and saved encrypted (see secret_store.py).
@@ -4043,6 +4090,7 @@ settings_elements = _token_widgets + [
     settings_callsign_entry,
     settings_aircraft_label,
     settings_aircraft_dropdown,
+    settings_crew_button,
     settings_version_label,
     settings_status_label,
     settings_update_button,
@@ -4065,6 +4113,7 @@ register_ui_element(settings_callsign_label, pygame.Rect((1524, 206), (110, 24))
 register_ui_element(settings_callsign_entry, pygame.Rect((1640, 204), (120, 28)))
 register_ui_element(settings_aircraft_label, pygame.Rect((1524, 244), (110, 24)))
 register_ui_element(settings_aircraft_dropdown, pygame.Rect((1640, 242), (120, 28)))
+register_ui_element(settings_crew_button, pygame.Rect((1770, 166), (126, 28)))
 register_ui_element(settings_version_label, pygame.Rect((1770, 204), (126, 28)))
 register_ui_element(settings_status_label, pygame.Rect((1770, 242), (126, 28)))
 register_ui_element(settings_window_mode_label, pygame.Rect((1524, 282), (110, 24)))
@@ -4403,6 +4452,8 @@ def show_update_progress():
 
 def set_settings_panel_visible(visible):
     global settings_panel_visible
+    if settings_panel_visible and not visible and settings_callsign_entry.get_text() != MULTIPLAYER_CALLSIGN:
+        set_own_callsign(settings_callsign_entry.get_text())
     settings_panel_visible = bool(visible)
     for element in settings_elements:
         if settings_panel_visible:
@@ -4411,7 +4462,45 @@ def set_settings_panel_visible(visible):
             element.hide()
 
 
+def show_dropdown_choice(dropdown, choice):
+    """Put a choice in a dropdown as if it had been picked."""
+    if dropdown_value(dropdown.selected_option) == choice:
+        return
+    dropdown.selected_option = (choice, choice)
+    closed = dropdown.menu_states["closed"]
+    closed.selected_option = (choice, choice)
+    if closed.selected_option_button is not None:
+        closed.selected_option_button.set_text(choice)
+
+
+def set_own_callsign(text):
+    global MULTIPLAYER_CALLSIGN
+    before, MULTIPLAYER_CALLSIGN = MULTIPLAYER_CALLSIGN, sanitize_multiplayer_callsign(text)
+    settings_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
+    multiplayer_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
+    if order_from_entry.get_text() == before:
+        order_from_entry.set_text(MULTIPLAYER_CALLSIGN)
+    sync_multiplayer_menu_status()
+    sync_settings_fields()
+
+
+def set_multi_crew(on):
+    global multi_crew_on
+    multi_crew_on = bool(on)
+    show_dropdown_choice(multiplayer_crew_dropdown, "ON" if multi_crew_on else "OFF")
+    sync_multi_crew_button_style()
+    update_multiplayer_channel_assignments()
+    sync_multiplayer_menu_status()
+
+
+def sync_multi_crew_button_style():
+    settings_crew_button.set_text("MULTI-CREW ON" if multi_crew_on else "MULTI-CREW OFF")
+    apply_state_colour(settings_crew_button, pygame.Color("#99C979" if multi_crew_on else "#b13b3b"))
+    settings_crew_button.rebuild()
+
+
 def sync_settings_fields():
+    show_dropdown_choice(settings_aircraft_dropdown, dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE))
     settings_simulator_dropdown.selected_option = "X-Plane" if xplane == 1 else "MSFS"
     settings_window_mode_dropdown.selected_option = settings_window_mode
     settings_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
@@ -4462,10 +4551,12 @@ def apply_window_mode(option):
 
 
 def set_simulator_mode(mode):
-    global xplane, lat, long, alt, sm, aq
+    global xplane, lat, long, alt, sm, aq, plane_altitude_ft
     if mode == "MSFS":
         if xplane == 1:
+            remove_all_injected_ships()
             xplane = 0
+            plane_altitude_ft = None
             lat = None
             long = None
             alt = None
@@ -4477,12 +4568,19 @@ def set_simulator_mode(mode):
                 sm = None
                 aq = None
                 print("Flight Simulator not detected")
-            clear_xplane_ship_export()
     else:
         if xplane == 0:
+            try:
+                remove_all_injected_ships()
+            except OSError as exc:
+                print(f"MSFS ships were not removed: {exc}")
+            ship_injections.clear()
             xplane = 1
+            plane_altitude_ft = None
+            lat = None
+            long = None
+            alt = None
             simulator_button.set_text("X-Plane")
-            remove_all_injected_ships()
     settings_simulator_dropdown.selected_option = "X-Plane" if xplane == 1 else "MSFS"
     sync_ship_inject_button_style()
 
@@ -4497,6 +4595,7 @@ json_path = r"aircraft_position.json"
 last_xplane_read_time = 0
 xplane_read_interval = 0.1
 last_xplane_data = None
+XPLANE_FILE_FRESH_SECONDS = 10.0  # an older aircraft_position.json is left over from another flight
 
 # Global list to hold all rows
 contact_define_row_array = []
@@ -4799,9 +4898,9 @@ def draw_menu_panel(surface, rect, title, subtitle=""):
 def website_ship_feed_status():
     """(text, colour) for the Traffic panel's ship-source line."""
     if multiplayer_role == "JOIN":
-        return "Ships come from the multiplayer host", MENU_MUTED_TEXT
+        return "Ships: host", MENU_MUTED_TEXT
     if not website_ships_settings()["enabled"]:
-        return "Using your own ships: contact cards and civilian traffic", MENU_MUTED_TEXT
+        return "Ships: local", MENU_MUTED_TEXT
     if website_ships_feed_live():
         count = sum(1 for contact in contacts if getattr(contact, "source", "") == "Website")
         return f"LIVE · {count} ship{'s' if count != 1 else ''} from modvirtual.net", MENU_OK
@@ -4844,17 +4943,10 @@ def draw_menu_chrome(surface):
     # Contacts heading and hint
     contacts_y = MENU_CONTACTS_RECT.y - 30
     surface.blit(menu_font(15, bold=True).render("CONTACTS", True, MENU_TITLE_TEXT), (MENU_MARGIN, contacts_y))
-    surface.blit(
-        menu_font(12).render(
-            "Fill in a card and press + ADD to create the contact. Scroll the cards to see more.",
-            True, MENU_MUTED_TEXT
-        ),
-        (MENU_MARGIN + 100, contacts_y + 3)
-    )
 
-    draw_menu_panel(surface, MENU_SCENARIO_RECT, "SCENARIO", "Save or load the contacts above")
+    draw_menu_panel(surface, MENU_SCENARIO_RECT, "SCENARIO")
     draw_menu_panel(surface, MENU_TRAFFIC_RECT, "TRAFFIC")
-    draw_menu_panel(surface, MENU_MULTIPLAYER_RECT, "MULTIPLAYER", "Leave on OFF to play alone")
+    draw_menu_panel(surface, MENU_MULTIPLAYER_RECT, "MULTIPLAYER")
 
     # Ship-source status sits where the Traffic panel's subtitle would be.
     feed_text, feed_colour = website_ship_feed_status()
@@ -4915,13 +5007,18 @@ def wrap_notify_text(text, font, width):
 def draw_notifications(surface):
     now = time.time()
     notifications[:] = [item for item in notifications if item["until"] > now]
-    if not notifications:
+    falling = [] if in_menu else falling_buoys()
+    if not notifications and not falling:
         return
-    font = menu_font(14)
     x = canvas_width - MENU_MARGIN - NOTIFY_WIDTH
     y = MENU_HEADER_H + 12
     if possub_open:  # below its panel, not over the text box
         y = max(y, possub_panel_bottom + 8)
+    if falling:
+        y = draw_falling_buoy_card(surface, falling, canvas_width - MENU_MARGIN, y) + 8
+    if not notifications:
+        return
+    font = menu_font(14)
     for item in reversed(notifications):
         accent, background = NOTIFY_COLOURS.get(item["level"], NOTIFY_COLOURS["info"])
         lines = wrap_notify_text(item["text"], font, NOTIFY_WIDTH - 40)
@@ -4936,6 +5033,31 @@ def draw_notifications(surface):
         card.set_alpha(alpha)
         surface.blit(card, (x, y))
         y += height + 8
+
+
+FALLING_ROWS_MAX = 6
+
+
+def draw_falling_buoy_card(surface, falling, right, y):
+    """The buoys in the air, soonest first, each with the time to the water. Returns the card's bottom."""
+    now, font = time.time(), internal_canvas_font(15, bold=True)
+    rows = falling[:FALLING_ROWS_MAX]
+    more = len(falling) - len(rows)
+    card = pygame.Rect(right - 270, y, 270, 12 + 26 * (len(rows) + bool(more)))
+    accent, background = NOTIFY_COLOURS["warn"]
+    pygame.draw.rect(surface, background, card)
+    pygame.draw.rect(surface, accent, card, width=1)
+    for index, item in enumerate(rows):
+        top = y + 6 + 26 * index
+        part = max(0.0, min(1.0, (now - item["released"]) / max(0.1, item["at"] - item["released"])))
+        seconds = font.render(f"{max(0, math.ceil(item['at'] - now))} s", True, MENU_TITLE_TEXT)
+        surface.blit(font.render(f"BUOY {item['channel']} FALLING", True, MENU_TITLE_TEXT), (card.x + 14, top + 1))
+        surface.blit(seconds, (card.right - 14 - seconds.get_width(), top + 1))
+        pygame.draw.rect(surface, (80, 66, 40), (card.x + 14, top + 20, card.w - 28, 3))
+        pygame.draw.rect(surface, accent, (card.x + 14, top + 20, int((card.w - 28) * part), 3))
+    if more:
+        surface.blit(font.render(f"+{more} MORE", True, MENU_TITLE_TEXT), (card.x + 14, y + 7 + 26 * len(rows)))
+    return card.bottom
 
 
 def draw_menu():
@@ -5018,6 +5140,7 @@ def set_menu_visible(visible):
         civilian_lon_entry.show()
         multiplayer_role_dropdown.show()
         multiplayer_callsign_entry.show()
+        multiplayer_crew_dropdown.show()
         multiplayer_player_type_dropdown.show()
         multiplayer_team_dropdown.show()
         multiplayer_password_label.show()
@@ -5077,6 +5200,7 @@ def set_menu_visible(visible):
         civilian_lon_entry.hide()
         multiplayer_role_dropdown.hide()
         multiplayer_callsign_entry.hide()
+        multiplayer_crew_dropdown.hide()
         multiplayer_aircraft_dropdown.hide()
         multiplayer_player_type_dropdown.hide()
         multiplayer_team_dropdown.hide()
@@ -5118,13 +5242,13 @@ def start_game(progress_callback=None):
 
     if xplane == 1:
         progress_callback(0.62, "Reading aircraft position")
-        json_path = r"aircraft_position.json"
-        with open(json_path, "r") as f:
-            data = json.load(f)
-
-        lat = data["latitude"]
-        long = data["longitude"]
-        alt = data["altitude_ft"] 
+        give_up = time.time() + 1.5
+        while not read_xplane_position():
+            if time.time() > give_up:
+                lat = long = alt = None  # the same as when MSFS isn't running
+                break
+            update_xplane_link()
+            time.sleep(0.05)
 
     else:
         progress_callback(0.62, "Connecting to simulator")
@@ -6161,7 +6285,6 @@ launch_button = pygame_gui.elements.UIButton(
     text='LAUNCH',
     manager=manager,
     container=controls_panel,
-    tool_tip_text="Launch your selected equipment."
 )
 
 arm_button = pygame_gui.elements.UIButton(
@@ -6169,14 +6292,12 @@ arm_button = pygame_gui.elements.UIButton(
     text="ARM", 
     manager=manager,
     container=controls_panel,
-    tool_tip_text="Arm your selected equipment."
 )
 auto_buoy_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((720, 26), (100, 30)),
     text="AUTO",
     manager=manager,
     container=controls_panel,
-    tool_tip_text="Toggle auto buoy drops from the active search pattern."
 )
 auto_buoy_status_label = pygame_gui.elements.UILabel(
     relative_rect=pygame.Rect((824, 31), (96, 20)),
@@ -6402,12 +6523,37 @@ def multiplayer_password_status_label_text():
     return "PW OK" if multiplayer_contact_password_ok() else "PW BAD"
 
 
+# Who is in our aircraft (multicrew.py). The rest of multi-crew is with the multiplayer code.
+def own_player():
+    return {"id": MULTIPLAYER_ID, "callsign": MULTIPLAYER_CALLSIGN, "player_type": dropdown_value(MULTIPLAYER_PLAYER_TYPE), "crew": multi_crew_on}
+
+
+def in_crew():
+    return multiplayer_enabled and not DEDICATED_HOST_MODE and multicrew.key(own_player()) is not None
+
+
+def crewmates():
+    """The other players in our aircraft."""
+    if not in_crew():
+        return []
+    ours = multicrew.key(own_player())
+    return [peer for peer in multiplayer_peers.values() if multicrew.key(peer) == ours]
+
+
+def other_aircraft():
+    """The players to draw: one for each aircraft that isn't ours."""
+    ours = multicrew.key(own_player()) if in_crew() else None
+    return [peer for peer in multicrew.aircraft(multiplayer_peers.values()) if ours is None or multicrew.key(peer) != ours]
+
+
 def sync_multiplayer_menu_status():
     player_type = dropdown_value(MULTIPLAYER_PLAYER_TYPE)
     platform = multiplayer_platform_label()
     team = dropdown_value(MULTIPLAYER_TEAM) if player_type != "Aircraft" else ""
     password_suffix = f" / {multiplayer_password_status_label_text()}" if multiplayer_role in ("SERVER", "HOST", "JOIN") else ""
     suffix = f" / {platform}" + (f" / {team}" if team else "") + password_suffix
+    crew = f" / CREW {len(crewmates()) + 1}" if in_crew() else ""
+    suffix += crew
     if multiplayer_role != "OFF":
         suffix += f" / {multiplayer_link_label()}"
     if player_type in ("Ship", "Submarine"):
@@ -6420,7 +6566,7 @@ def sync_multiplayer_menu_status():
         multiplayer_status_label.set_text(f"HOSTING {MULTIPLAYER_CALLSIGN}{suffix}")
     elif multiplayer_host_seen:
         age = max(0.0, time.time() - multiplayer_host_seen.get("last_seen", time.time()))
-        multiplayer_status_label.set_text(f"JOIN READY: host {multiplayer_host_seen.get('callsign', 'HOST')} ({age:.0f}s)")
+        multiplayer_status_label.set_text(f"JOIN READY: host {multiplayer_host_seen.get('callsign', 'HOST')} ({age:.0f}s){crew}")
     else:
         multiplayer_status_label.set_text("JOIN: waiting for host")
 
@@ -6461,7 +6607,7 @@ depth_entry = pygame_gui.elements.UITextEntryLine(
 depth_entry.set_allowed_characters("numbers")
 depth_entry.set_text_length_limit(4)
 depth_entry.set_text("90")
-depth_entry.set_tooltip(f"Hydrophone depth in feet, {BUOY_MIN_DEPTH_FT}-{BUOY_MAX_DEPTH_FT}. Below the layer hears deep submarines better.")
+depth_entry.set_tooltip(f"Hydrophone depth in feet, {BUOY_MIN_DEPTH_FT}-{BUOY_MAX_DEPTH_FT}")
 
 sonobuoy_dropdown = force_dropdown_up(pygame_gui.elements.UIDropDownMenu(
     options_list=["SSQ-36B(XBT)","SSQ-53D(DIFAR)","STINGRAY(TORPEDO)","SSQ-62(DICASS)", *DIPPER_SONARS], 
@@ -6574,13 +6720,11 @@ bearing_lines_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((1400, 10), (110, 28)),
     text="LINES ON",
     manager=manager,
-    tool_tip_text="Toggle all passive sonobuoy bearing lines and uncertainty wedges."
 )
 ship_inject_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((1515, 10), (110, 28)),
     text="SHIPS OFF",
     manager=manager,
-    tool_tip_text="MSFS: inject GAIST ships. X-Plane: export ships and push multiplayer positions."
 )
 
 nav_heading_label = pygame_gui.elements.UILabel(
@@ -6701,7 +6845,7 @@ search_editing = None  # the saved search being changed, or None
 SEARCH_REACHED_NM = 0.5  # this close to a waypoint counts as flying over it
 
 search_pattern_panel = pygame_gui.elements.UIPanel(
-    relative_rect=pygame.Rect((1048, 54), (840, 386)),
+    relative_rect=pygame.Rect((1048, 54), (840, 294)),
     manager=manager
 )
 search_pattern_title = pygame_gui.elements.UILabel(
@@ -6810,7 +6954,7 @@ search_pattern_import_button = pygame_gui.elements.UIButton(
 )
 search_pattern_status_label = pygame_gui.elements.UILabel(
     relative_rect=pygame.Rect((716, 82), (104, 22)),
-    text="Both mouse buttons on map to place.",
+    text="",
     manager=manager,
     container=search_pattern_panel
 )
@@ -6924,12 +7068,6 @@ search_pattern_auto_buoy_button = pygame_gui.elements.UIButton(
     manager=manager,
     container=search_pattern_panel
 )
-search_pattern_hint = pygame_gui.elements.UITextBox(
-    html_text="Datum snaps to nearest 0.5 NM from aircraft. Offset is bearing/range from aircraft. Pattern is a parallel sweep.",
-    relative_rect=pygame.Rect((12, 294), (808, 58)),
-    manager=manager,
-    container=search_pattern_panel
-)
 
 search_pattern_ui_elements = [
     search_pattern_panel,
@@ -6969,8 +7107,7 @@ search_pattern_ui_elements = [
     search_pattern_clear_reference_button,
     search_pattern_buoy_spacing_label,
     search_pattern_buoy_spacing_entry,
-    search_pattern_auto_buoy_button,
-    search_pattern_hint
+    search_pattern_auto_buoy_button
 ]
 
 
@@ -6986,7 +7123,7 @@ def set_search_pattern_panel_visible(visible):
 
 set_search_pattern_panel_visible(False)
 
-register_ui_element(search_pattern_panel, pygame.Rect((1048, 54), (840, 386)))
+register_ui_element(search_pattern_panel, pygame.Rect((1048, 54), (840, 294)))
 register_ui_element(search_pattern_close_button, pygame.Rect((764, 8), (56, 26)))
 register_ui_element(search_pattern_type_dropdown, pygame.Rect((96, 42), (170, 28)))
 register_ui_element(search_pattern_heading_entry, pygame.Rect((366, 42), (70, 28)))
@@ -7337,7 +7474,6 @@ xbt_tab_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((8, 578), (72, 26)),
     text="XBT",
     manager=manager,
-    tool_tip_text="Open XBT temperature and sound-speed profile panel."
 )
 xbt_panel_close_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((862, 584), (64, 26)),
@@ -7348,7 +7484,6 @@ xbt_raytrace_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((88, 584), (104, 26)),
     text="RAY POINT",
     manager=manager,
-    tool_tip_text="Click a point to trace rays from the selected XBT using the selected XBT profile."
 )
 xbt_raytrace_clear_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((198, 584), (70, 26)),
@@ -8079,8 +8214,8 @@ def draw_sub_line(surf, color, center, radius, start_angle_deg, end_angle_deg, w
 def bearing_path_screen(lat_value, lon_value, bearing_deg, length_nm, steps=12):
     """Screen points along a true bearing.
 
-    The map stretches east-west and long bearings curve on it, so each point is
-    worked out on the globe instead of with a straight screen angle.
+    Long bearings curve on a Mercator chart, so each point is worked out on the
+    globe instead of with a straight screen angle.
     """
     points = []
     for step in range(steps + 1):
@@ -8296,11 +8431,11 @@ class Active_Sonobuoy(pygame.sprite.Sprite):
 # The helicopter hovers at about 40 ft and lowers the sonar body on a 700 ft
 # cable. The cable is measured from the aircraft, so 660 ft is the deepest it
 # gets at a 40 ft hover. Both sonars share the same figures for now. Range, pulse and winch figures are game values.
-DIPPER_HOVER_FT = 40.0
+DIPPER_HOVER_FT = 60.0
 DIPPER_HOVER_MIN_FT = 20.0
-DIPPER_HOVER_MAX_FT = 60.0
+DIPPER_HOVER_MAX_FT = 80.0
 DIPPER_HOVER_MAX_KT = 10.0
-DIPPER_BREAK_FT = 80.0  # past these the sonar is winched in by itself
+DIPPER_BREAK_FT = 100.0  # past these the sonar is winched in by itself
 DIPPER_BREAK_KT = 15.0
 DIPPER_BREAK_GRACE_S = 3.0
 DIPPER_CABLE_FT = 700.0
@@ -8372,7 +8507,7 @@ dipper_last_send = 0.0
 
 def aircraft_height_ft():
     """Height above the sea, or None if the simulator hasn't said."""
-    value = plane_altitude_ft if xplane != 1 and plane_altitude_ft is not None else alt
+    value = plane_altitude_ft if plane_altitude_ft is not None else alt
     return None if value is None else float(value)
 
 
@@ -8405,7 +8540,7 @@ def dipper_deploy_problem(selection):
     """Why this sonar can't be lowered now, or None."""
     sonar_name, carriers = DIPPER_SONARS[selection]
     if not aircraft_carries(sonar_name):
-        return f"{sonar_name} is only on the {' and '.join(carriers)}. Set AIRCRAFT in the menu."
+        return f"{sonar_name} is only on the {' and '.join(carriers)}. Set AIRCRAFT in SETTINGS."
     height = aircraft_height_ft()
     if height is None or not DIPPER_HOVER_MIN_FT <= height <= DIPPER_HOVER_MAX_FT:
         now_at = "unknown" if height is None else f"{height:.0f} ft"
@@ -8416,6 +8551,10 @@ def dipper_deploy_problem(selection):
         return f"Too fast to lower the sonar: {dipper_speed_kt:.0f} kt, {DIPPER_HOVER_MAX_KT:.0f} kt at most."
     if not sea_depth_at(float(lat), float(long)) and point_is_land(float(lat), float(long)):
         return "The sonar can't be lowered over land."
+    crew_ids = {peer["id"] for peer in crewmates()}
+    down = next((item for item in active_sono_array if getattr(item, "owner", None) in crew_ids), None)
+    if down is not None:
+        return f"The sonar is already down on channel {down.channel}."
     if not displayed_channel:
         return "No free channel for the sonar."
     return None
@@ -8735,7 +8874,6 @@ class Sonobuoy(pygame.sprite.Sprite):
         screen_pos = map_layer.translate_point(pygame.Vector2(self.x, self.y))
         self.icon_rect = self.icon_image.get_rect(center=screen_pos)
         if self.range_circle:
-            # A circle on the globe is an ellipse on this map.
             east, north = pixels_per_nm_axes_at(pygame.Vector2(self.x, self.y))
             radius_x = max(1, int(DIFAR_REFERENCE_RANGE_NM * east * map_layer.zoom))
             radius_y = max(1, int(DIFAR_REFERENCE_RANGE_NM * north * map_layer.zoom))
@@ -8767,14 +8905,11 @@ def pixels_per_nm_at(pos):
 
 
 def pixels_per_nm_axes_at(pos):
-    """Return local east-west and north-south map scales in pixels per NM."""
+    """The map's local scale east-west and north-south, in map pixels per NM at zoom 1. The same both ways on Mercator."""
     pos = pygame.Vector2(pos)
     east_nm_per_pixel = world_distance_nm(pos, pygame.Vector2(pos.x + 1, pos.y))
-    north_nm_per_pixel = world_distance_nm(pos, pygame.Vector2(pos.x, pos.y + 1))
-    return (
-        1 / east_nm_per_pixel if east_nm_per_pixel > 0 else 1.0,
-        1 / north_nm_per_pixel if north_nm_per_pixel > 0 else 1.0,
-    )
+    scale = 1 / east_nm_per_pixel if east_nm_per_pixel > 0 else 1.0
+    return scale, scale
 
 
 def draw_dotted_line(surface, colour, start, end, width=1, dash_length=8, gap_length=6):
@@ -8816,7 +8951,7 @@ def draw_dotted_circle(surface, colour, center, radius, width=1, dash_degrees=7,
 
 
 def draw_dotted_ellipse(surface, colour, center, radius_x, radius_y, width=1, dash_degrees=7, gap_degrees=5):
-    """Draw a dotted ellipse for a geographic circle on an equirectangular map."""
+    """Draw a dotted ellipse."""
     if radius_x <= 0 or radius_y <= 0:
         return
     center = pygame.Vector2(center)
@@ -8946,14 +9081,11 @@ class Torpedo:
             self.finished = True
             return
 
-        step_nm = (self.speed_kts / 3600) * dt_seconds
         self.find_target(contact_list)
         if self.target is None:
             # No acoustic target yet: run straight from the launch heading so
             # the weapon still visibly leaves the aircraft.
-            step_pixels = step_nm * pixels_per_nm_at(self.pos)
-            self.pos.x += math.sin(math.radians(self.heading)) * step_pixels
-            self.pos.y += -math.cos(math.radians(self.heading)) * step_pixels
+            self.pos = move_submarine_pix(self.pos.x, self.pos.y, self.speed_kts, self.heading, dt_seconds)
             append_fading_trail(self, self.pos, max_points=40)
             if draw_map:
                 self.draw()
@@ -8989,9 +9121,7 @@ class Torpedo:
             self.detonation_started = time.time()
             return
 
-        step_pixels = step_nm * pixels_per_nm_at(self.pos)
-        self.pos.x += math.sin(math.radians(self.heading)) * step_pixels
-        self.pos.y += -math.cos(math.radians(self.heading)) * step_pixels
+        self.pos = move_submarine_pix(self.pos.x, self.pos.y, self.speed_kts, self.heading, dt_seconds)
 
         append_fading_trail(self, self.pos, max_points=40)
         if draw_map:
@@ -9064,104 +9194,279 @@ def launch_torp():
 sono_duration = 5000  
         
 sono_channel_array = ["None"]
-active_sonobuoy = False
-pending_sono_launch_channel = None
 xbt_exists = False
 timer = Timer(0.1 * 60)
 
 def launch_xbt():
-    global sonoArmed, xbt_counter, latest_xbt_profile, xbt_panel_selected_label
-    global xbt_exists
+    global sonoArmed
     if sonoArmed == True:
         play_launch_sound()
         xbt_channel = displayed_channel
-        bt_sono = pygame.Vector2(latlong_to_pix(player_pos.x, player_pos.y))
-        spawn_splash(bt_sono)
-        spawn_msfs_splash(player_pos.x, player_pos.y)
-        xbt_counter += 1
-        xbt_label = f"CH {xbt_channel}"
-        xbt_profile = XBT(player_pos.x, player_pos.y, seabed_depth, position=bt_sono, label=xbt_label)
-        xbt_profile.update()
-        latest_xbt_profile = xbt_profile
-        xbt_profiles[xbt_label] = xbt_profile
-        xbt_array.append(bt_sono)
+        release_buoy(xbt_channel, lambda buoy_lat, buoy_lon: xbt_in_water(xbt_channel, buoy_lat, buoy_lon), wait=0.0)
         sonoArmed = False
         sync_arm_button_style()
-        xbt_exists = True
-        xbt_panel_selected_label = xbt_label
-        if contact_context_panel.visible:
-            update_xbt_panel_selector()  # don't cover the contact being worked on
-        else:
-            open_xbt_panel(xbt_label)
         advance_displayed_channel_after_launch(xbt_channel)
-        timer.start()
-            
-            
-map_path = "Tiled.tmx"
-map_surfaces = list()
-tmx_data = load_pygame(map_path)
 
-map_surfaces.append((map_surf, map_surf.get_size(), 0))
 
-# create new renderer (camera)
+def xbt_in_water(xbt_channel, buoy_lat, buoy_lon):
+    global xbt_counter, latest_xbt_profile, xbt_panel_selected_label, xbt_exists
+    bt_sono = pygame.Vector2(latlong_to_pix(buoy_lat, buoy_lon))
+    xbt_counter += 1
+    xbt_label = f"CH {xbt_channel}"
+    xbt_profile = XBT(buoy_lat, buoy_lon, seabed_depth, position=bt_sono, label=xbt_label)
+    xbt_profile.update()
+    latest_xbt_profile = xbt_profile
+    xbt_profiles[xbt_label] = xbt_profile
+    xbt_array.append(bt_sono)
+    xbt_exists = True
+    xbt_panel_selected_label = xbt_label
+    if contact_context_panel.visible:
+        update_xbt_panel_selector()  # don't cover the contact being worked on
+    else:
+        open_xbt_panel(xbt_label)
+    timer.start()
 
-map_surface = pygame.Surface((1920/2,1080),pygame.HWSURFACE | pygame.DOUBLEBUF)                              
-map_layer = pyscroll.BufferedRenderer(
-    data=pyscroll.data.TiledMapData(tmx_data),
-    size=map_surface.get_size(),
-    clamp_camera=False,
-)
-map_width = tmx_data.width * tmx_data.tilewidth
-map_height = tmx_data.height * tmx_data.tileheight
 
-full_map = pygame.Surface((map_width, map_height)).convert_alpha()
-full_map.fill((0, 0, 0, 0))  # optional transparent background
+map_surface = pygame.Surface((1920/2,1080),pygame.HWSURFACE | pygame.DOUBLEBUF)
+MAP_ZOOM_MIN, MAP_ZOOM_MAX = 0.25, 500.0
 
-map_rect = full_map.get_rect()
-map_layer.draw(full_map, map_rect)
 
+class MapView:
+    """How far the map is zoomed in: screen pixels for each world pixel of longitude."""
+    zoom = 1.0
+
+
+map_layer = MapView()
 
 camera_offset = pygame.Vector2(0, 0)
 is_panning = False
 last_mouse_pos = pygame.Vector2(0, 0)
 
-map_layer.zoom = 1
-
-map_group = PyscrollGroup(map_layer=map_layer, default_layer=1)
-
 
 def exact_map_translate(point):
-    """World position -> map screen position.
+    """World position -> map screen position, on the Mercator chart (sea_chart.py).
 
-    Replaces the map library's version, which rounds to whole world pixels
-    (about 2.7 NM) and so moved symbols off their true place when zoomed in.
     This is the exact reverse of map_screen_pos_to_world().
     """
     return (
         int(round((point[0] - map_centre_x) * map_layer.zoom + map_surf.get_width() / 2)),
-        int(round((point[1] - map_centre_y) * map_layer.zoom + map_surf.get_height() / 2)),
+        int(round((sea_chart.chart_y(point[1]) - sea_chart.chart_y(map_centre_y)) * map_layer.zoom + map_surf.get_height() / 2)),
     )
+
+
+def step_map_zoom(steps):
+    map_layer.zoom = float(max(MAP_ZOOM_MIN, min(MAP_ZOOM_MAX, map_layer.zoom * 1.3 ** steps)))
 
 
 map_layer.translate_point = exact_map_translate
 
-def launch_active_sonobuoy():
-    global sonoArmed, sono_time_up, active_sonobuoy
+def launch_sonobuoy(active=False):
+    """Drop a DIFAR, or a DICASS if active. It starts working when it reaches the water."""
+    global sonoArmed
     play_launch_sound()
     if sonoArmed == True:
+        channel, buoy_depth = displayed_channel, depth
+        release_buoy(channel, lambda buoy_lat, buoy_lon: sonobuoy_in_water(active, channel, buoy_depth, buoy_lat, buoy_lon))
+        advance_displayed_channel_after_launch(channel)
+        sonoArmed = False
+        sync_arm_button_style()
 
-        sono_timer.start()
-        active_sonobuoy = True
-        
-def launch_sonobuoy():
-    global sonoArmed, sono_time_up
-    play_launch_sound()
 
-    
-    if sonoArmed == True:
-        active_sonobuoy = False
-        sono_timer.start()
+def sonobuoy_in_water(active, channel, buoy_depth, buoy_lat, buoy_lon):
+    world_pos = latlong_to_pix(buoy_lat, buoy_lon)
+    if active:
+        sono = Active_Sonobuoy(world_pos, buoy_depth, sonoS_surface, len(sono_array), channel, 2, 3, 7, 200)
+        active_sono_array.append(sono)
+    else:
+        sono = Sonobuoy(world_pos, buoy_depth, sonoD_surface, len(sono_array), channel)
+        spectro_array.append(SpectrogramUI(sono))
+        sono_array.append(sono)
+    announce_buoy_depth(sono)
+    if str(channel) not in sono_channel_array:
+        sono_channel_array.append(str(channel))
+    sono_channel_array.sort(key=lambda x: int(x) if x.isdigit() else -1)
+    for slot in spectrogram_slot_array:
+        slot.update_ui()
 
+
+# --- sonobuoys on their way down ---
+# In MSFS each buoy falls under its parachute (sonobuoy_drop.py, a program of its own)
+# and works once it is in the water. Elsewhere, or without the models, it takes a second.
+BUOY_WAIT = 1.0
+buoy_falls = {}  # name: a buoy in the air, or afloat with its model in MSFS
+buoy_process = buoy_socket = buoy_address = None
+buoy_ready = False
+buoy_count = 0
+buoy_next_say = buoy_next_start = 0.0
+
+
+def buoy_models_usable():
+    return xplane != 1 and globals().get("sm") is not None and not player_is_ship_or_sub() and sonobuoy_package_installed()
+
+
+def own_buoy_release():
+    """Where a buoy let go now starts from, for its fall. None if we aren't in the air."""
+    height_ft = current_aircraft_deck_altitude_ft()
+    if player_is_ship_or_sub() or not player_pos_known or height_ft is None or not math.isfinite(height_ft) or height_ft < 15:
+        return None
+    speed, way = float(aircraft_groundspeed_kt or 0) * 0.514444, math.radians(float(hdg or 0))
+    return {
+        "lat": float(player_pos.x), "lon": float(player_pos.y), "height": height_ft * 0.3048, "heading": float(hdg or 0), "east": speed * math.sin(way),
+        "north": speed * math.cos(way), "wind": float(sea_weather.get("wind_ms", 0)), "wind_from": float(sea_weather.get("wind_from", 0)),
+    }
+
+
+def release_buoy(channel, in_water, wait=BUOY_WAIT, start=None):
+    """Let a buoy go. in_water(lat, lon) runs when it reaches the sea; None if that is another player's vASW's job.
+
+    start: another aircraft's own_buoy_release(), for a buoy that isn't ours."""
+    global buoy_count
+    ours, models = start is None, buoy_models_usable()
+    if ours and xplane != 1 and globals().get("sm") is not None and not models and not player_is_ship_or_sub() and not sonobuoy_package_check["told"]:
+        sonobuoy_package_check["told"] = True
+        notify(f"Sonobuoy model not installed in MSFS. Copy the \"{os.path.join('MSFS Community', SONOBUOY_PACKAGE)}\" folder from the vASW folder "
+               "into your MSFS Community folder, then restart MSFS.", "warn")
+    if ours:
+        start = own_buoy_release() if models else None
+    buoy_count += 1
+    item = {"channel": channel, "in_water": in_water, "wet": False, "place": None, "at": time.time() + wait, "order": None, "released": time.time()}
+    if start is not None:
+        fall = sonobuoy_drop.Fall(start["lat"], start["lon"], start["height"], start["east"], start["north"], start["wind"], start["wind_from"], heading=start["heading"])
+        item.update(at=time.time() + fall.seconds, place=fall.latlon(fall.seconds), fall=fall)
+        if models:
+            item["order"] = {"drop": buoy_count} if ours else {"drop": buoy_count, **start}
+    buoy_falls[buoy_count] = item
+    if item["at"] <= time.time():
+        buoy_reaches_water(item)
+
+
+def buoy_reaches_water(item):
+    item["wet"] = True
+    if item["in_water"] is None:
+        return
+    buoy_lat, buoy_lon = item["place"] or (float(player_pos.x), float(player_pos.y))
+    spawn_splash(latlong_to_pix(buoy_lat, buoy_lon))
+    if item["order"] is None:
+        spawn_msfs_splash(buoy_lat, buoy_lon)
+    item["in_water"](buoy_lat, buoy_lon)
+
+
+def falling_buoy_channels():
+    return {int(item["channel"]) for item in buoy_falls.values() if not item["wet"] and is_numeric_channel(item["channel"])}
+
+
+def falling_buoys():
+    return sorted((item for item in buoy_falls.values() if not item["wet"]), key=lambda item: item["at"])
+
+
+def falling_buoy_place(item, now):
+    """Where a falling buoy is now, ending exactly where it will splash. None if we have no fall for it."""
+    fall = item.get("fall")
+    if fall is None:
+        return None
+    part = max(0.0, min(1.0, (now - item["released"]) / max(0.1, item["at"] - item["released"])))
+    here, end = fall.latlon(part * fall.seconds), fall.latlon(fall.seconds)
+    return tuple(here[i] + (item["place"][i] - end[i]) * part for i in (0, 1))
+
+
+def draw_falling_buoys_map(surface):
+    now, colour = time.time(), NOTIFY_COLOURS["warn"][0]
+    label_font = scaled_sys_font(12, bold=True)
+    for item in falling_buoys():
+        place = falling_buoy_place(item, now)
+        if place is None:
+            continue
+        x, y = (int(value) for value in map_layer.translate_point(pygame.Vector2(latlong_to_pix(*place))))
+        pygame.draw.polygon(surface, colour, [(x - 9, y - 11), (x - 6, y - 17), (x, y - 20), (x + 6, y - 17), (x + 9, y - 11)])
+        for side in (-9, 9):
+            pygame.draw.line(surface, colour, (x + side, y - 11), (x, y - 3))
+        pygame.draw.rect(surface, colour, (x - 2, y - 3, 4, 9))
+        text = f"{item['channel']}  {max(0, math.ceil(item['at'] - now))} s"
+        surface.blit(label_font.render(text, True, (0, 0, 0)), (x + 14, y - 11))
+        surface.blit(label_font.render(text, True, colour), (x + 13, y - 12))
+
+
+def update_buoy_falls():
+    """Main loop: put buoys that have come down to work, and keep the program that shows them going."""
+    now = time.time()
+    for name, item in list(buoy_falls.items()):
+        if not item["wet"] and now >= item["at"]:
+            buoy_reaches_water(item)
+    floating = deployed_sonobuoy_channels() if buoy_falls else ()
+    for name, item in list(buoy_falls.items()):
+        waits = 20 if item["in_water"] is None else 0  # another vASW has to tell us about its buoy first
+        if item["wet"] and (item["order"] is None or (now > item["at"] + waits and int(item["channel"] or 0) not in floating)):
+            del buoy_falls[name]
+    talk_to_buoy_program(now)
+
+
+def talk_to_buoy_program(now):
+    global buoy_process, buoy_socket, buoy_address, buoy_ready, buoy_next_say, buoy_next_start
+    if buoy_process is not None and buoy_process.poll() is not None:
+        buoy_process, buoy_address, buoy_ready = None, None, False
+    if buoy_process is None:
+        if in_menu or now < buoy_next_start or not buoy_models_usable():
+            return
+        buoy_next_start = now + 30
+        if buoy_socket is None:
+            buoy_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            buoy_socket.bind(("127.0.0.1", 0))
+            buoy_socket.setblocking(False)
+        command = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)])
+        try:
+            buoy_process = subprocess.Popen(command + ["--sonobuoy-drops", str(buoy_socket.getsockname()[1])])
+        except OSError as exc:
+            print(f"Sonobuoy models did not start: {exc}")
+            return
+    while True:
+        try:
+            data, sender = buoy_socket.recvfrom(4096)
+        except OSError:  # nothing more
+            break
+        try:
+            said = json.loads(data)
+        except ValueError:
+            continue
+        if sender[0] != "127.0.0.1" or not isinstance(said, dict) or not said.get("buoys"):
+            continue
+        buoy_address = sender
+        if "ready" in said:
+            buoy_ready = bool(said["ready"])
+            if said.get("missing") and not sonobuoy_package_check["told"]:
+                sonobuoy_package_check["told"] = True
+                notify("MSFS has not loaded the sonobuoy model. Restart MSFS.", "warn")
+        item = buoy_falls.get(said.get("name"))
+        if item and not item["wet"]:  # it saw exactly where our aircraft was
+            item.update(at=float(said["at"]), place=tuple(said["place"]), heard=True)
+    if buoy_address is None:
+        return
+    words = []
+    if buoy_ready:
+        words = [item["order"] for item in buoy_falls.values() if item["order"] and not item.get("heard") and now - item["released"] < 1.0 and now >= item.get("asked", 0) + 0.2]
+        for item in buoy_falls.values():
+            if item["order"] in words:
+                item["asked"] = now
+    if now >= buoy_next_say:
+        buoy_next_say = now + 0.5
+        words.append({"keep": [name for name, item in buoy_falls.items() if item["order"]]})
+    for word in words:
+        try:
+            buoy_socket.sendto(json.dumps(word).encode("utf-8"), buoy_address)
+        except OSError as exc:
+            print(f"Sonobuoy models: {exc}")
+
+
+def stop_buoy_program():
+    if buoy_process is None or buoy_process.poll() is not None:
+        return
+    try:
+        if buoy_address:  # let it take its models out of MSFS
+            buoy_socket.sendto(b'{"quit": 1}', buoy_address)
+            buoy_process.wait(2)
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    buoy_process.terminate()
 
 
 def arm_sonobuoy():
@@ -9481,7 +9786,7 @@ class SpectrogramUI:
         #data_Surface.blit(self.ui_surface,(0,0))
 
 
-def add_manual_azigram_bearing_line(sono, detection):
+def add_manual_azigram_bearing_line(sono, detection, tell_crew=True):
     if sono is None or detection is None:
         return
     manual_azigram_bearing_lines.append({
@@ -9492,6 +9797,8 @@ def add_manual_azigram_bearing_line(sono, detection):
         "created": time.time(),
     })
     del manual_azigram_bearing_lines[:-12]
+    if tell_crew:
+        send_crew_event("line", channel=int(sono.channel), **{name: manual_azigram_bearing_lines[-1][name] for name in ("bearing", "freq", "label")})
 
 
 def draw_manual_azigram_bearing_lines_map(surface):
@@ -10480,25 +10787,11 @@ class Contact:
     def __len__(self):
         return len(self.tones)
 
-    def move(self, dt_seconds=1/60, nm_per_pix=2.6):
+    def move(self, dt_seconds=1/60):
+        """Travel along the bearing at the contact's speed. In miles, not map pixels: a pixel is narrower away from the equator."""
+        distance_nm = self.speed * dt_seconds / 3600.0
+        set_contact_latlon(self, *destination_from_bearing(self.contact_lat, self.contact_long, self.bearing, distance_nm))
 
-        pix_per_frame = (self.speed / nm_per_pix) * (dt_seconds / 3600.0)
-
-        dx = math.sin(math.radians(self.bearing)) * pix_per_frame
-        dy = -math.cos(math.radians(self.bearing)) * pix_per_frame
-
-        # Update FLOAT position
-        self.pos.x += dx
-        self.pos.y += dy
-
-        # Sync rect to float position
-        self.contact_rect.center = (round(self.pos.x), round(self.pos.y))
-
-        # Update lat/long from float position
-        self.contact_lat, self.contact_long = pix_to_latlong(
-            self.pos.x,
-            self.pos.y
-        )
     def set_bearing(self, new_bearing_deg):
         """Update the contact's bearing."""
         self.bearing = new_bearing_deg % 360  # keep within 0-359
@@ -11232,6 +11525,9 @@ def current_ownship_latlon():
         return float(lat), float(long)
 
     try:
+        if time.time() - os.path.getmtime("aircraft_position.json") > XPLANE_FILE_FRESH_SECONDS and not DEDICATED_HOST_MODE:
+            print("Civilian traffic skipped: X-Plane is not connected")
+            return None
         with open("aircraft_position.json", "r", encoding="utf-8") as f:
             position_data = json.load(f)
         json_lat = float(position_data["latitude"])
@@ -12549,7 +12845,7 @@ def multiplayer_player_traffic_origins(include_recently_lost=False):
             "lon": float(own_latlon[1]),
             "active": True
         })
-    for peer in multiplayer_peers.values():
+    for peer in other_aircraft() if own_latlon is not None else multicrew.aircraft(multiplayer_peers.values()):
         try:
             origins.append({
                 "id": str(peer.get("id", "")),
@@ -14038,7 +14334,7 @@ def internal_pos_on_right_display(internal_pos):
 def map_screen_pos_to_world(map_pos):
     return pygame.Vector2(
         ((map_pos.x - map_surf.get_width() / 2) / map_layer.zoom) + map_centre_x,
-        ((map_pos.y - map_surf.get_height() / 2) / map_layer.zoom) + map_centre_y
+        sea_chart.world_y((map_pos.y - map_surf.get_height() / 2) / map_layer.zoom + sea_chart.chart_y(map_centre_y))
     )
 
 
@@ -15566,11 +15862,15 @@ def dispatch_search_pattern_launch_action(action):
             return False
         try:
             send_multiplayer_action_payload(sock, json.dumps(action).encode("utf-8"), "launch request")
+            show_requested_buoy(action["selection"], action["channel"])
+            if action["selection"] in BUOY_SELECTIONS:
+                crew_buoy_away(action["selection"], action["channel"], action["release"])
             return True
         except OSError as exc:
             print(f"[MP] auto buoy launch request failed: {exc}")
             return False
-    apply_multiplayer_launch_action(action)
+    if apply_multiplayer_launch_action(action) and action["selection"] in BUOY_SELECTIONS:
+        crew_buoy_away(action["selection"], action["channel"], action["release"])
     return True
 
 
@@ -15601,6 +15901,10 @@ def set_auto_buoy_enabled(enabled):
             search_pattern_status_label.set_text("Generate a pattern first.")
             auto_buoy_enabled = False
             auto_buoy_pending_drops = []
+        elif any(peer.get("auto") for peer in crewmates()):
+            search_pattern_status_label.set_text("AUTO already on in this crew.")
+            auto_buoy_enabled = False
+            auto_buoy_pending_drops = []
         else:
             auto_buoy_pending_drops = build_auto_buoy_pending_drops()
             if not auto_buoy_pending_drops:
@@ -15621,6 +15925,8 @@ def auto_drop_search_pattern_buoys():
 
 
 def launch_auto_buoy_drop(drop, launch_point=None):
+    if not sonobuoy_loaded(drop["selection"]):
+        return False  # it stays pending
     point = pygame.Vector2(launch_point if launch_point is not None else drop["point"])
     launch_lat, launch_lon = pix_to_latlong(point.x, point.y)
     action = {
@@ -15634,6 +15940,7 @@ def launch_auto_buoy_drop(drop, launch_point=None):
         "lat": float(launch_lat),
         "lon": float(launch_lon),
         "hdg": float(hdg or 0),
+        "release": own_buoy_release(),
         "seeker_mode": selected_torpedo_mode,
         "target_frequency": selected_torpedo_frequency,
     }
@@ -15876,24 +16183,15 @@ def draw_scale_bar(surface, map_layer):
     start_y = surf_height - 30 - TAC_STATUS_H
     pixel_length = 100
 
-    # --- Convert screen → world manually ---
-    def screen_to_world(screen_pos):
-        sx, sy = screen_pos
-
-        world_x = ((sx - surf_width/2) / map_layer.zoom) + map_centre_x
-        world_y = ((sy - surf_height/2) / map_layer.zoom) + map_centre_y
-
-        return world_x, world_y
-
-    world1 = screen_to_world((start_x, start_y))
-    world2 = screen_to_world((start_x + pixel_length, start_y))
+    world1 = map_screen_pos_to_world(pygame.Vector2(start_x, start_y))
+    world2 = map_screen_pos_to_world(pygame.Vector2(start_x + pixel_length, start_y))
 
     lat1, lon1 = pix_to_latlong(*world1)
     lat2, lon2 = pix_to_latlong(*world2)
 
     distance_nm = haversine(lat1, lon1, lat2, lon2)
 
-    nice_values = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50]
+    nice_values = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
     display_nm = min(nice_values, key=lambda x: abs(x - distance_nm))
 
     scale_pixels = pixel_length * (display_nm / distance_nm)
@@ -16214,6 +16512,8 @@ multiplayer_known_models = {"time": -1e9, "titles": set()}
 def multiplayer_model_usable(title):
     """Does this computer know the model the host picked? Refreshed once a minute."""
     now = time.time()
+    if title.startswith(xplane_ships.PREFIX):
+        return xplane_fleet.find(title) is not None
     if now - multiplayer_known_models["time"] > 60.0:
         multiplayer_known_models["time"] = now
         titles = set()
@@ -16463,10 +16763,98 @@ def multiplayer_state_payloads():
     return payloads
 
 
+# --- several players in one aircraft (multicrew.py) ---
+def crew_fields():
+    """What we tell the others about our place in a crew."""
+    stores = p8_cockpit.left() if p8_cockpit.multi_crew() else None
+    height = plane_altitude_ft
+    return {
+        "crew": multi_crew_on, "follow": not own_position_live, "auto": auto_buoy_enabled,
+        "height": None if height is None else float(height), "p8": stores,
+    }
+
+
+def follow_crew_aircraft():
+    """Without a simulator of our own, we are where a crewmate's simulator says the aircraft is."""
+    global crew_position, lat, long, hdg, alt, plane_altitude_ft, aircraft_groundspeed_kt
+    flying = None if own_position_live else next((peer for peer in crewmates() if not peer.get("follow")), None)
+    if flying is None:
+        crew_position = None
+        return
+    if crew_position is None:
+        crew_position = multicrew.Follow()
+    lat, long = crew_position.update(flying, time.time(), destination_from_bearing)
+    hdg, alt, aircraft_groundspeed_kt = flying["hdg"], flying["alt"], flying["speed"]
+    plane_altitude_ft = flying["height"] if flying.get("height") is not None else flying["alt"]
+
+
+def crew_stores_holder():
+    """The crewmate whose aircraft we launch from, if ours isn't connected to this vASW."""
+    if p8_cockpit.multi_crew():
+        return None
+    return min((peer for peer in crewmates() if peer.get("p8") is not None), key=lambda peer: peer["id"], default=None)
+
+
+def crew_stores_left():
+    """Sonobuoys left in a crewmate's aircraft, or None if no aircraft is counting."""
+    holder = crew_stores_holder()
+    if holder is None:
+        return None
+    # Launches that aren't in their count yet.
+    global crew_stores_seen
+    before, crew_stores_seen = crew_stores_seen, (holder["id"], holder["p8"])
+    if before is not None and before[0] == holder["id"] and holder["p8"] < before[1]:
+        del crew_launches[:before[1] - holder["p8"]]
+    crew_launches[:] = [when for when in crew_launches if time.time() - when < 5.0]
+    return max(0, holder["p8"] - len(crew_launches))
+
+
+def send_crew_event(event, **details):
+    if not crewmates():
+        return
+    sock = ensure_multiplayer_socket()
+    if sock is None:
+        return
+    payload = json.dumps({
+        "kind": "vASW-crew", "id": MULTIPLAYER_ID, "action_id": uuid.uuid4().hex[:12], "event": event, **details
+    }).encode("utf-8")
+    if not multiplayer_on_website():  # the website doesn't lose packets
+        now = time.time()
+        multiplayer_action_resends.extend([now + delay, payload, "crew message"] for delay in MULTIPLAYER_ACTION_REPEATS)
+    send_multiplayer_payload(sock, payload, "crew message", include_peers=True)
+
+
+def crew_buoy_away(selection, channel, release):
+    """We launched a sonobuoy: take it out of the aircraft, and tell the crew."""
+    ours, holder = p8_cockpit.multi_crew(), crew_stores_holder()
+    p8_cockpit.spend()
+    if holder is not None:
+        crew_launches.append(time.time())
+    send_crew_event("buoy", selection=selection, channel=int(channel or 0), release=release, spend=None if ours or holder is None else holder["id"])
+
+
+def apply_crew_event(packet, now):
+    peer = next((peer for peer in crewmates() if peer["id"] == str(packet.get("id"))), None)
+    if peer is None or multiplayer_action_already_seen(packet, now):
+        return
+    if packet.get("event") == "buoy" and packet.get("selection") in BUOY_SELECTIONS:
+        if packet.get("spend") == MULTIPLAYER_ID:
+            p8_cockpit.spend()
+        start, channel = received_buoy_release(packet.get("release")), int(packet.get("channel"))
+        # When we host, the launch request itself makes the buoy fall here.
+        if start is not None and 1 <= channel <= 99 and not multiplayer_is_host_role():
+            release_buoy(channel, None, start=start)
+    elif packet.get("event") == "line":
+        channel, bearing, freq = int(packet["channel"]), float(packet["bearing"]), float(packet["freq"])
+        sono = next((buoy for buoy in sono_array if int(buoy.channel) == channel), None)
+        if sono is not None and math.isfinite(bearing) and math.isfinite(freq):
+            add_manual_azigram_bearing_line(sono, {"bearing": bearing % 360, "freq": freq, "label": str(packet.get("label", "AZI"))[:24]}, tell_crew=False)
+
+
 def multiplayer_players_for_state():
     now = time.time()
     return [
-        {key: peer.get(key) for key in ("id", "callsign", "aircraft_type", "player_type", "team", "lat", "lon", "hdg", "alt", "depth", "speed")}
+        {key: peer.get(key) for key in ("id", "callsign", "aircraft_type", "player_type", "team", "lat", "lon", "hdg", "alt", "depth", "speed", "crew", "follow", "auto", "height", "p8")}
         | {"age": round(max(0.0, now - float(peer.get("last_seen", now))), 1)}
         for peer in multiplayer_peers.values()
     ]
@@ -16495,6 +16883,7 @@ def apply_multiplayer_state_players(packet):
                 "lat": float(item["lat"]), "lon": float(item["lon"]),
                 "hdg": float(item.get("hdg", 0) or 0), "alt": float(item.get("alt", 0) or 0),
                 "depth": float(item.get("depth", 0) or 0), "speed": float(item.get("speed", 0) or 0),
+                **multicrew.fields(item),
                 "addr": "", "via_host": True,
                 "last_seen": now - min(5.0, max(0.0, float(item.get("age", 0) or 0))),
             }
@@ -16546,7 +16935,7 @@ def deployed_sonobuoy_channels():
         match = re.fullmatch(r"CH\s+(\d+)", str(label).strip(), re.IGNORECASE)
         if match:
             channels.add(int(match.group(1)))
-    return channels
+    return channels | falling_buoy_channels()
 
 
 def update_channel_range_label():
@@ -16608,31 +16997,20 @@ def update_multiplayer_channel_assignments():
         return
 
     if multiplayer_is_host_role():
-        participants = [{
-            "id": MULTIPLAYER_ID,
-            "callsign": MULTIPLAYER_CALLSIGN
-        }]
-        for peer in multiplayer_peers.values():
-            participants.append({
-                "id": str(peer.get("id")),
-                "callsign": str(peer.get("callsign", "MP"))
-            })
-        participants.sort(key=lambda item: (item["callsign"].upper(), item["id"]))
-
-        count = max(1, len(participants))
-        base = 99 // count
-        remainder = 99 % count
+        # A crew shares one block of channels, so it doesn't matter who launches.
+        crews = multicrew.groups([own_player(), *multiplayer_peers.values()])
+        base, remainder = divmod(99, len(crews))
         assignments = {}
         next_channel = 1
-        for index, participant in enumerate(participants):
-            span = base + (1 if index < remainder else 0)
+        for index, crew in enumerate(crews):
             start_ch = next_channel
-            end_ch = min(99, next_channel + span - 1)
-            assignments[participant["id"]] = {
-                "callsign": participant["callsign"],
-                "start": start_ch,
-                "end": end_ch
-            }
+            end_ch = min(99, next_channel + base + (1 if index < remainder else 0) - 1)
+            for player in crew:
+                assignments[str(player["id"])] = {
+                    "callsign": str(player["callsign"]),
+                    "start": start_ch,
+                    "end": end_ch
+                }
             next_channel = end_ch + 1
 
         if assignments != multiplayer_channel_assignments:
@@ -16680,8 +17058,6 @@ def advance_displayed_channel_after_launch(channel):
 
 
 def apply_multiplayer_launch_action(action):
-    global xbt_counter, latest_xbt_profile, xbt_exists, xbt_panel_selected_label, multiplayer_last_state_broadcast
-
     try:
         selection = str(action.get("selection", ""))
         launch_depth = float(action.get("depth", depth))
@@ -16689,7 +17065,7 @@ def apply_multiplayer_launch_action(action):
         launch_lat = float(action.get("lat"))
         launch_lon = float(action.get("lon"))
     except (TypeError, ValueError):
-        return
+        return False
 
     if multiplayer_is_host_role() and selection in ("SSQ-53D(DIFAR)", "SSQ-62(DICASS)", "SSQ-36B(XBT)"):
         update_multiplayer_channel_assignments()
@@ -16703,14 +17079,55 @@ def apply_multiplayer_launch_action(action):
             replacement = first_available_channel_in_range(requester_range)
             if replacement is None:
                 print(f"[MP] launch rejected: no channels free in {requester_range[0]}-{requester_range[1]}")
-                return
+                return False
             print(f"[MP] remapped requested CH {channel} to CH {replacement} for assigned range {requester_range[0]}-{requester_range[1]}")
             channel = replacement
 
-    world_pos = latlong_to_pix(launch_lat, launch_lon)
-    spawn_splash(world_pos)
-    spawn_msfs_splash(launch_lat, launch_lon)
+    def in_water(buoy_lat, buoy_lon):
+        finish_multiplayer_launch(action, selection, launch_depth, channel, buoy_lat, buoy_lon)
 
+    if selection in BUOY_SELECTIONS:
+        if str(action.get("id", "")) == str(MULTIPLAYER_ID):
+            release_buoy(channel, in_water, wait=0.0)
+            return True
+        start = received_buoy_release(action.get("release"))
+        if start is not None:
+            release_buoy(channel, in_water, start=start)
+            return True
+    spawn_splash(latlong_to_pix(launch_lat, launch_lon))
+    spawn_msfs_splash(launch_lat, launch_lon)
+    in_water(launch_lat, launch_lon)
+    return True
+
+
+BUOY_SELECTIONS = ("SSQ-53D(DIFAR)", "SSQ-62(DICASS)", "SSQ-36B(XBT)")
+
+
+def received_buoy_release(release):
+    """Another player's own_buoy_release(), checked. None if they sent none."""
+    names = ("lat", "lon", "height", "heading", "east", "north", "wind", "wind_from")
+    try:
+        start = {name: float(release[name]) for name in names}
+    except (TypeError, KeyError, ValueError):
+        return None
+    if not all(math.isfinite(value) for value in start.values()) or abs(start["lat"]) > 89 or not 0 <= start["height"] <= 15000:
+        return None
+    return start if max(abs(start[name]) for name in ("east", "north", "wind")) < 400 else None
+
+
+def show_requested_buoy(selection, channel):
+    """We asked the host for a buoy: it does the work, we only watch it fall."""
+    if selection not in BUOY_SELECTIONS:
+        return
+    if buoy_models_usable():
+        release_buoy(channel, None)
+    elif crew_position is not None and own_buoy_release() is not None:
+        release_buoy(channel, None, start=own_buoy_release())
+
+
+def finish_multiplayer_launch(action, selection, launch_depth, channel, launch_lat, launch_lon):
+    global xbt_counter, latest_xbt_profile, xbt_exists, xbt_panel_selected_label, multiplayer_last_state_broadcast
+    world_pos = latlong_to_pix(launch_lat, launch_lon)
     if selection == "SSQ-53D(DIFAR)":
         buoy = Sonobuoy(world_pos, launch_depth, sonoD_surface, len(sono_array), channel)
         buoy.depth = launch_depth
@@ -16879,6 +17296,7 @@ def send_multiplayer_launch_request():
         "lat": launch_lat,
         "lon": launch_lon,
         "hdg": float(hdg or 0),
+        "release": own_buoy_release(),
         "seeker_mode": selected_torpedo_mode,
         "target_frequency": float(selected_torpedo_frequency),
         "password": multiplayer_contact_password,
@@ -16887,6 +17305,7 @@ def send_multiplayer_launch_request():
     try:
         send_multiplayer_action_payload(sock, json.dumps(action).encode("utf-8"), "launch request")
         print(f"[MP] requested host launch: {sono_selection}")
+        show_requested_buoy(sono_selection, int(displayed_channel or 0))
         return True
     except OSError as exc:
         print(f"[MP] launch request failed: {exc}")
@@ -17183,6 +17602,7 @@ def multiplayer_packet():
         "alt": float(alt or 0),
         "depth": float(ownship_current_depth if player_is_submarine() else 0.0),
         "speed": float(ownship_current_speed if player_is_ship_or_sub() else aircraft_groundspeed_kt),
+        **crew_fields(),
         "password": multiplayer_contact_password,
         "timestamp": time.time()
     }
@@ -17294,6 +17714,10 @@ def handle_multiplayer_packet(packet, addr, now):
             apply_multiplayer_contact_command(packet)
         return
 
+    if packet.get("kind") == "vASW-crew":
+        apply_crew_event(packet, now)
+        return
+
     if packet.get("kind") == "vASW-host" or packet.get("role") == "HOST":
         host = {
             "id": str(packet.get("id")),
@@ -17315,7 +17739,7 @@ def handle_multiplayer_packet(packet, addr, now):
             rival = True
             if host["id"] not in multiplayer_rival_hosts:
                 multiplayer_rival_hosts.add(host["id"])
-                notify(f"{host['callsign']} is also hosting on this network. Players will only join one of you.", "warn")
+                notify(f"{host['callsign']} is also hosting on this network.", "warn")
         elif (
             first_host_seen and multiplayer_host_seen is not None
             and multiplayer_host_seen.get("id") != "direct-server"  # the stand-in until the real host answers
@@ -17363,6 +17787,7 @@ def handle_multiplayer_packet(packet, addr, now):
             "alt": float(packet.get("alt", 0)),
             "depth": float(packet.get("depth", 0)),
             "speed": float(packet.get("speed", 0)),
+            **multicrew.fields(packet),
             "addr": addr[0],
             "last_seen": now
         }
@@ -17373,8 +17798,12 @@ def handle_multiplayer_packet(packet, addr, now):
         return
 
     multiplayer_recently_lost_peers.pop(peer["id"], None)
-    first_seen = peer["id"] not in multiplayer_peers
+    known = multiplayer_peers.get(peer["id"])
+    first_seen = known is None
     multiplayer_peers[peer["id"]] = peer
+    if not first_seen and multicrew.key(known) != multicrew.key(peer) and multiplayer_is_host_role():
+        update_multiplayer_channel_assignments()
+        multiplayer_last_state_broadcast = 0.0
     if first_seen:
         print(f"[MP] saw {peer.get('player_type', 'Aircraft').lower()} {peer['callsign']} from {peer['addr']}")
         if multiplayer_is_host_role():
@@ -17412,7 +17841,7 @@ def draw_remote_aircraft_map(surface):
     if not multiplayer_enabled:
         return
 
-    for peer in multiplayer_peers.values():
+    for peer in other_aircraft():
         peer_world = pygame.Vector2(latlong_to_pix(peer["lat"], peer["lon"]))
         peer_screen = map_layer.translate_point(peer_world)
         pygame.draw.circle(surface, (255, 190, 80), peer_screen, 9, 1)
@@ -17425,7 +17854,7 @@ def draw_remote_aircraft_radar(surface, player_world, center, radar_radius, pixe
     if not multiplayer_enabled:
         return
 
-    for peer in multiplayer_peers.values():
+    for peer in other_aircraft():
         peer_world = pygame.Vector2(latlong_to_pix(peer["lat"], peer["lon"]))
         peer_screen = radar_point_from_world(peer_world, player_world, center, pixels_per_nm, rotation_deg)
         if center.distance_to(peer_screen) > radar_radius:
@@ -18013,6 +18442,114 @@ def draw_visible_contacts_on_map(surface):
         draw_contact_data_block(surface, contact, screen_pos, contact_display_colour(contact))
 
 
+def tactical_feed_snapshot():
+    """What the cockpit map may show: the same buoys, lines and contacts as this map."""
+    if in_menu:
+        return {"active": False}
+    return tactical_feed.build_snapshot(
+        contacts, sono_array, active_sono_array, manual_azigram_bearing_lines, torp_array,
+        to_latlon=pix_to_latlong, is_visible=contact_is_radar_visible, label_for=radar_contact_tag,
+        target=torpedo_designated_contact, lines_on=bearing_lines_visible, range_circle_nm=DIFAR_REFERENCE_RANGE_NM,
+    )
+
+
+# --- the RAF Poseidon add-on's launchers (p8_link.py) ---
+p8_cockpit = p8_link.P8Link()
+cockpit_feed = tactical_feed.TacticalFeed(enabled=not DEDICATED_HOST_MODE, p8_link=p8_cockpit)
+p8_refusal_told = 0.0
+
+
+def sonobuoy_loaded(selection):
+    """Can this be launched? In a multi-crew Poseidon a sonobuoy has to be in a launcher first."""
+    global p8_refusal_told
+    if selection not in BUOY_SELECTIONS or (p8_cockpit.can_launch() and crew_stores_left() != 0):
+        return True
+    if time.time() - p8_refusal_told > 5:  # an auto drop asks every frame
+        p8_refusal_told = time.time()
+        notify("No sonobuoy loaded: load a launcher in the aircraft", "warn")
+    return False
+
+
+def update_p8_cockpit():
+    """Main loop: hear the aircraft, and launch when its RELEASE button is pressed."""
+    ours = not in_menu and dropdown_value(MULTIPLAYER_PLAYER_TYPE) == "Aircraft" and dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE) == "P8"
+    p8_cockpit.draws = ours and buoy_models_usable()
+    pressed = p8_cockpit.releases(ours)
+    for _ in range(p8_cockpit.torpedoes):
+        launch_cockpit_torpedo()
+    for _ in range(pressed):
+        if sono_selection in BUOY_SELECTIONS:
+            launch_selected(from_cockpit=True)
+        else:
+            notify("Nothing released: select a sonobuoy first", "warn")
+        p8_cockpit.handled()
+
+
+def launch_cockpit_torpedo():
+    """The aircraft let a torpedo go: launch ours, and leave the launch bar as it is."""
+    global sono_selection
+    before, sono_selection = sono_selection, "STINGRAY(TORPEDO)"
+    try:
+        launch_selected(from_cockpit=True)
+    finally:
+        sono_selection = before
+
+
+def draw_buoy_avail_light(surface):
+    """The same light as in the cockpit, over the launch button."""
+    crew_stores = crew_stores_left()
+    if in_menu or not controls_panel.visible or not (p8_cockpit.linked() or crew_stores is not None):
+        return
+    lit = p8_cockpit.can_launch() and crew_stores != 0
+    light = pygame.Rect(controls_panel.rect.x + 22, controls_panel.rect.y + 4, 150, 20)
+    pygame.draw.rect(surface, (22, 92, 214) if lit else (14, 20, 30), light)
+    pygame.draw.rect(surface, (120, 176, 255) if lit else (52, 64, 80), light, width=1)
+    text = internal_canvas_font(13, bold=True).render("BUOY AVAIL", True, (240, 247, 255) if lit else (70, 84, 102))
+    surface.blit(text, text.get_rect(center=light.center))
+
+
+def launch_selected(from_cockpit=False):
+    """Launch what the launch bar shows. The cockpit's RELEASE has its own ARM, so ours is left as it is."""
+    global sonoArmed
+    if sono_selection is None:
+        return
+    if not player_pos_known:
+        notify("No position from the simulator yet, so nothing can be launched.", "warn")
+        return
+    if sono_selection in DIPPER_SONARS:
+        toggle_dipping_sonar()
+        return
+    if not sonoArmed and not from_cockpit:
+        notify("Nothing launched: press ARM first.", "warn")
+        return
+    if not sonobuoy_loaded(sono_selection):
+        return
+    armed_before, channel, release = sonoArmed, displayed_channel, own_buoy_release()
+    if multiplayer_role == "JOIN":
+        if send_multiplayer_launch_request():
+            if sono_selection in BUOY_SELECTIONS:
+                crew_buoy_away(sono_selection, displayed_channel, release)
+                advance_displayed_channel_after_launch(displayed_channel)
+            sonoArmed = False
+        else:
+            print("[MP] launch blocked: JOIN has no host link")
+            notify("Nothing launched: no link to the host.", "warn")
+    else:
+        sonoArmed = True
+        if sono_selection == "STINGRAY(TORPEDO)":
+            launch_torp()
+        elif sono_selection == "SSQ-36B(XBT)":
+            launch_xbt()
+        else:
+            launch_sonobuoy(active=sono_selection == "SSQ-62(DICASS)")
+        if sono_selection in BUOY_SELECTIONS:
+            crew_buoy_away(sono_selection, channel, release)
+        sonoArmed = False
+    if from_cockpit:
+        sonoArmed = armed_before
+    sync_arm_button_style()
+
+
 def draw_contact_creation_range_circles(surface):
     surface_rect = surface.get_rect().inflate(160, 160)
 
@@ -18129,7 +18666,6 @@ map_centre_y = 0
 
 
 time_elapsed = False 
-sono_reached_surface = False
 
 
 
@@ -18139,40 +18675,24 @@ zoom_threshold = [4,10,20]
 
 
 
-map_group.center((8000/2,4000/2))
-
 torpedo_surface = pygame.image.load("assets/torpedo.png").convert_alpha()
 player_sprite = Sprite(torpedo_surface)
 """ 
 map_group.add(player_sprite) """
 alt = None
-if alt is not None:
-    sono_timer = Timer(2) # SHOULD BE alt/10
-else:
-    sono_timer = Timer(1)
 
 #100ft/per sec
-def move_submarine_pix(x, y, speed_knots, bearing_deg, dt_seconds=1/60, nm_per_pix=2.6):
+def move_submarine_pix(x, y, speed_knots, bearing_deg, dt_seconds=1/60):
     """
-    Move submarine in pixels given speed in knots and bearing.
+    Move a submarine or torpedo in pixels given speed in knots and bearing.
     
     x, y: current pixel coordinates
-    speed_knots: submarine speed in knots
+    speed_knots: speed in knots
     bearing_deg: 0 = north, clockwise
     dt_seconds: timestep in seconds (default 1/60)
-    nm_per_pix: map scale (default 2.6 NM per pixel)
     """
-    # Convert speed to pixels per frame
-    pix_per_frame = (speed_knots / nm_per_pix) * (dt_seconds / 3600.0)
-    
-    # Compute delta x/y
-    dx = math.sin(math.radians(bearing_deg)) * pix_per_frame
-    dy = -math.cos(math.radians(bearing_deg)) * pix_per_frame  # negative for screen y
-    
-    # Update position
-    x_new = x + dx
-    y_new = y + dy
-    return pygame.Vector2(x_new, y_new)
+    place = destination_from_bearing(*pix_to_latlong(x, y), bearing_deg, speed_knots * dt_seconds / 3600.0)
+    return pygame.Vector2(latlong_to_pix(*place))
 map_centre_x = 3830
 map_centre_y = 700
 
@@ -18180,14 +18700,6 @@ map_centre_y = 700
 
 
 offset = 0
-
-def clamp_camera(vec):
-
-
-    w, h = map_layer.map_rect.size
-    vec.x = max(0, min(vec.x, w))
-    vec.y = max(0, min(vec.y, h))
-    return 
 
 base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 config_path = os.path.join(base_path, 'config.json')
@@ -18329,7 +18841,7 @@ HF_DEFAULT_URL = "https://modvirtual.net/api/map/hf"
 HF_FETCH_SECONDS = 15.0
 HF_DEPTH_RATE_MPS = 2.0
 HF_RETRY_SECONDS = 120.0
-HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER", "IUSS", "SEA RADAR", "MAD")
+HF_MODES = ("RECEIVERS", "HF", "ORDERS", "DOWNLINK", "DIPPER", "SEA RADAR", "MAD")
 hf_results = Queue()
 hf_fetch_running = False
 hf_last_fetch = 0.0
@@ -18409,7 +18921,7 @@ def store_token(name, value):
 
 def token_status_text():
     if multiplayer_role == "JOIN":
-        return "Only the host needs these"
+        return "HOST ONLY"
     if not hf_token():
         hf = "NOT SET"
     elif "token" in hf_last_error:
@@ -19284,9 +19796,6 @@ vlf_mode_button = pygame_gui.elements.UIButton(
 dipper_mode_button = pygame_gui.elements.UIButton(
     relative_rect=pygame.Rect((1400, 10), (64, 28)), text="DIPPER", manager=manager
 )
-iuss_mode_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((1350, 10), (48, 28)), text="IUSS", manager=manager
-)
 vlf_station_dropdown = force_dropdown_down(pygame_gui.elements.UIDropDownMenu(
     options_list=list(vlf_comms.STATIONS), starting_option="ANTHORN",
     relative_rect=pygame.Rect((LEFT_PANEL_WIDTH + 24, 106), (170, 30)), manager=manager, expansion_height_limit=220
@@ -19301,7 +19810,7 @@ vlf_value_entry = pygame_gui.elements.UITextEntryLine(
     relative_rect=pygame.Rect((LEFT_PANEL_WIDTH + 326, 174), (400, 30)), manager=manager
 )
 vlf_widgets = (vlf_station_dropdown, vlf_to_entry, vlf_key_entry, vlf_word_dropdown, vlf_value_entry)
-hf_tab_buttons = (hf_receivers_button, hf_decrypt_mode_button, hf_orders_mode_button, vlf_mode_button, dipper_mode_button, iuss_mode_button)
+hf_tab_buttons = (hf_receivers_button, hf_decrypt_mode_button, hf_orders_mode_button, vlf_mode_button, dipper_mode_button)
 hf_decrypt_widgets = (hf_cipher_entry, hf_key_entry, hf_decrypt_button, hf_clear_button)
 for _hf_widget in hf_tab_buttons + hf_decrypt_widgets + (hf_tune_entry,) + order_widgets + vlf_widgets:
     _hf_widget.hide()
@@ -19542,8 +20051,6 @@ def draw_hf_receivers(surface):
     detail_y = list_rect.bottom + 16
     message = hf_selected_message()
     if message is None:
-        hint = "Click a signal to see its message." if hf_received else "A tone sounds when a signal in range starts."
-        surface.blit(label_font.render(hint, True, TAC_DIM), (24, detail_y))
         return
     hf_draw_button(surface, pygame.Rect(24, detail_y, 120, 34), "TUNE IN", lambda: hf_tune_to(message))
     hf_draw_button(surface, pygame.Rect(156, detail_y, 190, 34), "SEND TO HF DECRYPT", lambda: hf_send_to_decrypt(message))
@@ -19650,7 +20157,7 @@ def order_send():
     hf_order_status.insert(0, {"id": order["id"], "to": order_to_entry.get_text().upper()[:20], "time": time.time(), "status": "WAITING"})
     del hf_order_status[20:]
     order_lines_added.clear()
-    order_note("Order ready. It goes out when the sub is up and listening.", TAC_GREEN)
+    order_note("Order ready.", TAC_GREEN)
 
 
 def order_cancel(order_id):
@@ -19683,7 +20190,7 @@ def draw_hf_orders(surface):
     list_rect = pygame.Rect(24, 216, width - 48, hf_orders.MAX_ORDERS * 30)
     pygame.draw.rect(surface, TAC_PANEL, list_rect)
     if not order_lines_added:
-        surface.blit(label_font.render("No orders yet. Pick one above and press ADD ORDER.", True, TAC_DIM), (36, 224))
+        surface.blit(label_font.render("No orders.", True, TAC_DIM), (36, 224))
     for index, (_, lines) in enumerate(order_lines_added):
         y = list_rect.y + index * 30
         text = " ".join(lines)
@@ -19827,7 +20334,7 @@ def vlf_press_send():
     })
     del vlf_status[20:]
     vlf_lines_added.clear()
-    vlf_note("Sending on HF. The station answers in RECEIVERS.", TAC_GREEN)
+    vlf_note("Sending on HF.", TAC_GREEN)
 
 
 def vlf_press_cancel(request_id):
@@ -19865,7 +20372,7 @@ def draw_downlink(surface):
     list_rect = pygame.Rect(24, 216, width - 48, vlf_comms.MAX_WORDS * 30)
     pygame.draw.rect(surface, TAC_PANEL, list_rect)
     if not vlf_lines_added:
-        surface.blit(label_font.render("No words yet. Pick one above and press ADD WORD.", True, TAC_DIM), (36, 224))
+        surface.blit(label_font.render("No words.", True, TAC_DIM), (36, 224))
     for index, line in enumerate(vlf_lines_added):
         y = list_rect.y + index * 30
         surface.blit(mono.render(f"{index + 1}  {line}", True, TAC_TEXT), (36, y + 6))
@@ -19944,8 +20451,6 @@ def draw_hf_decrypt(surface):
         surface.blit(cached_sys_font(TAC_FONT, 14).render(hf_output_error, True, TAC_AMBER), (box.x + 16, box.y + 14))
         return
     if not hf_output:
-        hint = "Paste a message (or send one from RECEIVERS), enter the key, then press DECRYPT."
-        surface.blit(cached_sys_font(TAC_FONT, 13).render(hint, True, TAC_DIM), (box.x + 16, box.y + 14))
         return
     hf_draw_button(surface, pygame.Rect(width - 144, 432, 120, 28), "COPY", lambda: hf_copy(hf_output, "Plaindress message"))
     areas = iuss.read_message(hf_output)
@@ -19972,34 +20477,6 @@ def draw_hf_decrypt(surface):
 # ---------------------------------------------------------------------------
 # In-game bars and map outlines
 # ---------------------------------------------------------------------------
-def build_coast_level(tolerance):
-    """Coast outlines with detail finer than `tolerance` world pixels left out."""
-    chunks = []
-    for coast in coastline_polylines:
-        points = np.array([latlong_to_pix(p[0], p[1]) for p in coast["points"]], dtype=float)
-        if tolerance > 0:
-            if np.max(np.ptp(points, axis=0)) < tolerance:
-                continue  # too small to see at this zoom
-            cells = np.floor(points / tolerance)
-            keep = np.ones(len(points), dtype=bool)
-            keep[1:-1] = np.any(cells[1:-1] != cells[:-2], axis=1)
-            points = points[keep]
-        for start in range(0, len(points) - 1, 100):
-            chunk = points[start:start + 101]
-            chunks.append(chunk)
-    low = np.array([chunk.min(axis=0) for chunk in chunks]) if chunks else np.zeros((0, 2))
-    high = np.array([chunk.max(axis=0) for chunk in chunks]) if chunks else np.zeros((0, 2))
-    return chunks, low, high
-
-
-# (use up to this zoom, outlines): less detail when zoomed out keeps it fast.
-coast_levels = [
-    (limit, build_coast_level(tolerance))
-    for limit, tolerance in ((2.0, 0.8), (6.0, 0.25), (20.0, 0.08), (float("inf"), 0.0))
-]
-coast_cache = {"key": None, "surface": None}
-
-
 # --- UK danger areas (openAIP) ---
 AREA_LINE = (138, 62, 58)
 danger_area_list = danger_areas.load()
@@ -20009,9 +20486,11 @@ danger_area_names_visible = True
 # MAP OPT: a small menu at the top right of the map and radar. (label, setting)
 depth_lines_visible = True
 depth_labels_visible = True
+sea_shading_visible = True
 MAP_OPTIONS = (
     ("DANGER AREAS", "danger_areas_visible"), ("AREA NAMES", "danger_area_names_visible"),
     ("DEPTH LINES", "depth_lines_visible"), ("DEPTH NUMBERS", "depth_labels_visible"),
+    ("SEA SHADING", "sea_shading_visible"),
     ("POSSUB AREAS", "possub_visible"), ("MAD MARKS", "mad_marks_visible"),
 )
 map_options_open = False
@@ -20092,7 +20571,7 @@ def add_possub(text):
     """DRAW AREA: turn the text into a yellow area, or say what is wrong with it."""
     global possub_message, possub_visible
     try:
-        corners, sorted_out = possub.polygon(possub.parse(text))
+        corners, _ = possub.polygon(possub.parse(text))
     except possub.BadCoordinates as exc:
         possub_message = (str(exc), TAC_AMBER)
         return None
@@ -20107,7 +20586,7 @@ def add_possub(text):
     possub_areas.append(area)
     possub_visible = True
     text = f"{area['label']} drawn from {len(corners)} points."
-    possub_message = (text + (" The sides crossed, so the points were put in order." if sorted_out else ""), TAC_GREEN)
+    possub_message = (text, TAC_GREEN)
     possub_entry.set_text("")
     changed_possubs()
     return area
@@ -20132,13 +20611,13 @@ def plot_iuss_area(area):
 def show_possub(area):
     """Centre the map on it, with some sea around it."""
     global map_centre_x, map_centre_y, display_mode, possub_visible
-    world = np.array([latlong_to_pix(*point) for point in area["points"]])
-    low, high = world.min(axis=0), world.max(axis=0)
+    chart = sea_chart.to_chart([latlong_to_pix(*point) for point in area["points"]])
+    low, high = chart.min(axis=0), chart.max(axis=0)
     width, height = map_surf.get_size()
-    map_centre_x, map_centre_y = (float(value) for value in (low + high) / 2)
+    middle = (low + high) / 2
+    map_centre_x, map_centre_y = float(middle[0]), sea_chart.world_y(float(middle[1]))
     size = np.maximum(high - low, 1e-6)
-    map_layer.zoom = float(max(1.0, min(500.0, 0.5 * width / size[0], 0.5 * height / size[1])))
-    map_group.center((map_centre_x, map_centre_y))
+    map_layer.zoom = float(max(MAP_ZOOM_MIN, min(MAP_ZOOM_MAX, 0.5 * width / size[0], 0.5 * height / size[1])))
     possub_visible = True
     if display_mode != "MAP":
         display_mode = "MAP"
@@ -20204,7 +20683,7 @@ def draw_possub_panel(surface, mouse):
         pygame.draw.rect(surface, TAC_PANEL, part)
     pygame.draw.rect(surface, TAC_LINE, panel, width=1)
     map_options_hits.append((panel, lambda: None))
-    surface.blit(small.render("COORDINATES, LAT THEN LONG, 3 OR MORE POINTS", True, TAC_DIM), (panel.x + 12, panel.y + 11))
+    surface.blit(small.render("COORDINATES", True, TAC_DIM), (panel.x + 12, panel.y + 11))
     y = entry.bottom + 8
     draw_small_button(surface, pygame.Rect(entry.x, y, 100, 26), "DRAW AREA", lambda: add_possub(possub_entry.get_text()), mouse)
     draw_small_button(surface, pygame.Rect(entry.x + 106, y, 70, 26), "PASTE", paste_possub, mouse)
@@ -20238,8 +20717,8 @@ def draw_possub_label(surface, area, centre):
 def draw_map_possubs(surface, zoom, half, centre):
     width, height = surface.get_size()
     for area in possub_shown_areas():
-        world = np.array([latlong_to_pix(*point) for point in area["points"]])
-        corners = [tuple(point) for point in ((world - centre) * zoom + half).tolist()]
+        chart = sea_chart.to_chart([latlong_to_pix(*point) for point in area["points"]])
+        corners = [tuple(point) for point in ((chart - centre) * zoom + half).tolist()]
         seen = possub.clip(corners, width, height)
         if len(seen) < 3:
             continue
@@ -20288,7 +20767,7 @@ def draw_searches(surface, mouse):
     map_options_hits.append((panel, lambda: None))
     surface.blit(small.render("SAVED SEARCHES", True, TAC_DIM), (panel.x + 12, panel.y + 9))
     if not rows:
-        surface.blit(small.render("None yet. Make a search, then press SAVE REF.", True, TAC_DIM), (panel.x + 12, panel.y + 40))
+        surface.blit(small.render("None", True, TAC_DIM), (panel.x + 12, panel.y + 40))
         return
     for index, reference in enumerate(rows[:fit]):
         row = pygame.Rect(panel.x + 4, panel.y + 30 + index * SEARCH_ROW_H, panel.width - 8, SEARCH_ROW_H)
@@ -20394,6 +20873,8 @@ def handle_map_options_event(event):
 DEPTH_FILE = os.path.join("assets", "uk_depth_contours.json")
 DEPTH_LINE = (30, 54, 96)
 DEPTH_TEXT = (84, 112, 158)
+DEPTH_LINE_SHADED = (50, 86, 122)  # over the shaded sea
+DEPTH_TEXT_SHADED = (124, 156, 192)
 
 
 def load_depth_lines():
@@ -20406,11 +20887,11 @@ def load_depth_lines():
                 points = np.array(points, dtype=float)
                 if points.ndim != 2 or len(points) < 2:
                     continue
-                world = np.column_stack(((points[:, 0] + 180) / 360 * 8000, (90 - points[:, 1]) / 180 * 4000))
+                chart = sea_chart.lonlat_to_chart(points)
                 lines.append({
-                    "depth": int(depth), "points": points, "world": world,
+                    "depth": int(depth), "points": points, "chart": chart,
                     "low": points.min(axis=0), "high": points.max(axis=0),
-                    "world_low": world.min(axis=0), "world_high": world.max(axis=0),
+                    "chart_low": chart.min(axis=0), "chart_high": chart.max(axis=0),
                 })
         return lines
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -20421,37 +20902,33 @@ def load_depth_lines():
 depth_line_list = load_depth_lines()
 
 
-def draw_depth_labels(surface, spots, keep_out=None):
+def draw_depth_labels(surface, spots, keep_out=None, colour=DEPTH_TEXT, plain=True):
     """Depth in metres on each line, left out where it would overlap another."""
     label_font = cached_sys_font(TAC_FONT, 11)
     placed = []
     for depth, (x, y) in spots:
-        text = label_font.render(f"{depth}", True, DEPTH_TEXT)
+        text = label_font.render(f"{depth}", True, colour)
         rect = text.get_rect(center=(int(x), int(y))).inflate(4, 0)
         if rect.collidelist(placed) >= 0 or (keep_out is not None and not keep_out(rect)):
             continue
         placed.append(rect.inflate(60, 30))
-        pygame.draw.rect(surface, TAC_SEA, rect)
+        pygame.draw.rect(surface, TAC_SEA if plain else min((surface.get_at(place) for place in (rect.topleft, rect.midtop, rect.midleft, rect.center)), key=sum), rect)  # break the line behind it
         surface.blit(text, (rect.x + 2, rect.y))
 
 
-def draw_map_depth_lines(surface, zoom, half, centre):
+def draw_map_depth_labels(surface, zoom, half, centre):
     view = surface.get_rect()
     spots = []
     for line in depth_line_list:
-        low = (line["world_low"] - centre) * zoom + half
-        high = (line["world_high"] - centre) * zoom + half
-        if high[0] < 0 or high[1] < 0 or low[0] > view.width or low[1] > view.height:
+        low = (line["chart_low"] - centre) * zoom + half
+        high = (line["chart_high"] - centre) * zoom + half
+        if high[0] < 0 or high[1] < 0 or low[0] > view.width or low[1] > view.height or max(high - low) <= 120:
             continue
-        if max(high - low) < 4:
-            continue  # too small to see at this zoom
-        points = np.rint((line["world"] - centre) * zoom + half)
-        pygame.draw.lines(surface, DEPTH_LINE, False, points, 1)
-        if depth_labels_visible and max(high - low) > 120:
-            inside = np.nonzero((points[:, 0] > 20) & (points[:, 0] < view.width - 20) & (points[:, 1] > 20) & (points[:, 1] < view.height - 20))[0]
-            if len(inside):
-                spots.append((line["depth"], points[inside[len(inside) // 2]]))
-    draw_depth_labels(surface, spots)
+        points = (line["chart"] - centre) * zoom + half
+        inside = np.nonzero((points[:, 0] > 20) & (points[:, 0] < view.width - 20) & (points[:, 1] > 20) & (points[:, 1] < view.height - 20))[0]
+        if len(inside):
+            spots.append((line["depth"], points[inside[len(inside) // 2]]))
+    draw_depth_labels(surface, spots, colour=DEPTH_TEXT_SHADED if sea_shading_visible else DEPTH_TEXT, plain=not sea_shading_visible)
 
 
 def draw_radar_depth_lines(surface, own_lat, own_lon, center, radar_radius, radar_range_nm, pixels_per_nm, rotation_deg):
@@ -20509,15 +20986,15 @@ def draw_map_danger_areas(surface, zoom, half, centre):
     view = surface.get_rect()
     labels = []
     for area in danger_area_list:
-        x0, y0 = latlong_to_pix(area["high"][1], area["low"][0])
-        x1, y1 = latlong_to_pix(area["low"][1], area["high"][0])
+        if "chart" not in area:
+            area["chart"] = sea_chart.lonlat_to_chart(area["points"])
+            area["chart_box"] = sea_chart.lonlat_to_chart([(area["low"][0], area["high"][1]), (area["high"][0], area["low"][1])]).tolist()
+        (x0, y0), (x1, y1) = area["chart_box"]
         left, top = (x0 - centre[0]) * zoom + half[0], (y0 - centre[1]) * zoom + half[1]
         right, bottom = (x1 - centre[0]) * zoom + half[0], (y1 - centre[1]) * zoom + half[1]
         if right < 0 or bottom < 0 or left > view.width or top > view.height or max(right - left, bottom - top) < 3:
             continue
-        if "world" not in area:
-            area["world"] = np.array([latlong_to_pix(p[1], p[0]) for p in area["points"]])
-        pygame.draw.lines(surface, AREA_LINE, False, np.rint((area["world"] - centre) * zoom + half), 1)
+        pygame.draw.aalines(surface, AREA_LINE, False, (area["chart"] - centre) * zoom + half)
         labels.append((area, pygame.Rect(left, top, right - left, bottom - top).clip(view)))
     draw_area_labels(surface, labels)
 
@@ -20553,29 +21030,35 @@ def draw_radar_danger_areas(surface, own_lat, own_lon, center, radar_radius, rad
     draw_area_labels(surface, labels)
 
 
+MAP_COAST = (128, 140, 150)
+map_chart = sea_chart.Chart(
+    os.path.join("assets", "coast.npz"), TAC_SEA, TAC_LAND, MAP_COAST, DEPTH_LINE, DEPTH_LINE_SHADED, seabed,
+    [(line["chart"], line["chart_low"], line["chart_high"]) for line in depth_line_list],
+) if not DEDICATED_HOST_MODE else None
+map_cache = {"key": None, "surface": None}
+
+
 def draw_map_background(surface):
-    """Coast outlines only, placed by the same calculation as every symbol."""
+    """The chart, then the areas marked on it, placed by the same calculation as every symbol."""
     zoom = float(map_layer.zoom)
-    size = surface.get_size()
-    key = (size, zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, possub_visible, possub_revision, multiplayer_role)
-    if coast_cache["key"] != key:
-        if coast_cache["surface"] is None or coast_cache["surface"].get_size() != size:
-            coast_cache["surface"] = pygame.Surface(size).convert()
-        layer = coast_cache["surface"]
-        layer.fill(TAC_SEA)
-        half = np.array(size, dtype=float) / 2
-        centre = np.array((map_centre_x, map_centre_y), dtype=float)
-        if depth_lines_visible:
-            draw_map_depth_lines(layer, zoom, half, centre)
-        chunks, low, high = next(level for limit, level in coast_levels if zoom <= limit)
-        visible = np.all((high >= centre - half / zoom) & (low <= centre + half / zoom), axis=1)
-        for index in np.nonzero(visible)[0]:
-            pygame.draw.lines(layer, TAC_COAST, False, np.rint((chunks[index] - centre) * zoom + half), 1)
+    half = np.array(surface.get_size(), dtype=float) / 2
+    centre = np.array((map_centre_x, sea_chart.chart_y(map_centre_y)), dtype=float)
+    if map_chart is None:
+        surface.fill(TAC_SEA)
+        return
+    key = (surface.get_size(), zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, sea_shading_visible, possub_visible, possub_revision, multiplayer_role)
+    if map_cache["key"] != key:
+        if map_cache["surface"] is None or map_cache["surface"].get_size() != surface.get_size():
+            map_cache["surface"] = pygame.Surface(surface.get_size()).convert()
+        layer = map_cache["surface"]
+        finished = map_chart.draw(layer, centre, zoom, sea_shading_visible, depth_lines_visible)
+        if depth_lines_visible and depth_labels_visible:
+            draw_map_depth_labels(layer, zoom, half, centre)
         if danger_areas_visible:
             draw_map_danger_areas(layer, zoom, half, centre)
         draw_map_possubs(layer, zoom, half, centre)
-        coast_cache["key"] = key
-    surface.blit(coast_cache["surface"], (0, 0))
+        map_cache["key"] = key if finished else None  # again next frame while a sharper chart is on its way
+    surface.blit(map_cache["surface"], (0, 0))
 
 
 # --- Dipping sonar page ---
@@ -20866,7 +21349,7 @@ def draw_dipper_page(surface):
     elif selection is not None:
         text, colour = f"{DIPPER_SONARS[selection][0]}  ABOARD", TAC_DIM
     else:
-        text, colour = "NONE ON THIS AIRCRAFT. SET AIRCRAFT TO SK HAS5, SK HAS6 OR EH10 IN THE MENU", TAC_AMBER
+        text, colour = "NONE ON THIS AIRCRAFT. SET AIRCRAFT TO SK HAS5, SK HAS6 OR EH10 IN SETTINGS", TAC_AMBER
     surface.blit(label_font.render(text, True, colour), (title.get_width() + 44, 56))
 
     def button(x, y, w, label, action, lit=None):
@@ -20907,11 +21390,11 @@ def draw_dipper_page(surface):
     position = internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0)
     pointed = low + (high - low) * (position.x - plot.x) / plot.width if plot.collidepoint(position) else None
     if passive:
-        text = "WHEEL: ZOOM   CLICK: MARK A LINE AND ITS HARMONICS" if pointed is None else f"{pointed:.1f} HZ   {(plot.bottom - position.y) * DIPPER_ROW_SECONDS:.0f} S AGO"
+        text = "" if pointed is None else f"{pointed:.1f} HZ   {(plot.bottom - position.y) * DIPPER_ROW_SECONDS:.0f} S AGO"
         if dipper_marker_hz is not None:
             text += f"   MARK {dipper_marker_hz:.1f} HZ"
     else:
-        text = "RANGE OF EACH ECHO, NEWEST PING AT THE BOTTOM" if pointed is None else f"{pointed:.2f} NM"
+        text = "" if pointed is None else f"{pointed:.2f} NM"
     surface.blit(label_font.render(text, True, TAC_DIM), (x + 8 if passive else x, 130))
 
     step = axis_step(high - low)
@@ -20970,9 +21453,8 @@ IUSS_MESSAGE_SECONDS = 60.0
 IUSS_MAX_AREAS, IUSS_MAX_BEARINGS = 3, 2  # in one message
 IUSS_MAX_CONTACTS = 5
 IUSS_PLACES_KEPT = 13  # two hours of reports
-IUSS_ROWS = 400
 IUSS_SAME_AREA_NM = 15.0
-# SURTASS: any Surface-Ship of class Surveillance tows an array. DSS: laid from the IUSS page.
+# SURTASS: any Surface-Ship of class Surveillance tows an array. DSS: kept from saved scenarios.
 SURTASS_MOST = 4
 SURTASS_SPEED_KT = 3.0
 SURTASS_DEAF_KT = 8.0
@@ -20983,12 +21465,10 @@ SURTASS_LEG_SECONDS = 900.0
 SURTASS_TURN_DPS = 0.5
 SURTASS_SETTLE_SECONDS = 60.0  # for the cable to come straight again
 DSS_MOST = 3
-DSS_LEAST_SEA_M = 180.0
 DSS_LIFE_SECONDS = 8 * 3600.0
 DSS_ALARM_NM = 20.0
 DSS_PINGS_KEPT = 8
 iuss_steered = 0.0
-iuss_enabled = True
 iuss_arrays = []
 iuss_contacts = []  # what has been reported, so it keeps its number
 iuss_last_number = 0
@@ -20997,14 +21477,11 @@ iuss_job = None
 iuss_next_array = 0
 iuss_next_look = 0.0
 iuss_next_report = None
-iuss_selected = 0
 iuss_random = np.random.default_rng()
-iuss_plot_cache = {"key": None, "surface": None}
 
 
 def iuss_config():
     return {
-        "enabled": iuss_enabled,
         "arrays": [{"name": item["name"], "lat": item["place"][0], "lon": item["place"][1]} for item in iuss_arrays if item["kind"] == "FIXED"],
         "dss": [
             {"name": item["name"], "lat": item["place"][0], "lon": item["place"][1], "laid": item["laid"], "pinging": item["pinging"]}
@@ -21021,7 +21498,6 @@ def new_iuss_array(name, place, kind="FIXED"):
         "depth": depth if kind == "FIXED" else min(SURTASS_DEPTH_M, 0.6 * depth),
         "water": None, "looks": [], "count": 0, "tracks": [], "state": "", "before": [], "course": None, "steady_at": 0.0,
         "pinging": False, "laid": time.time(), "pings": [], "echoes": [],
-        "gram": np.zeros((IUSS_ROWS, iuss.HIGH_HZ - iuss.LOW_HZ + 1), dtype=np.uint8),
     }
 
 
@@ -21090,41 +21566,15 @@ def surtass_ready(array, now):
     return True
 
 
-def lay_dss():
-    """Put a deployable array in the water here."""
-    if lat is None or long is None:
-        notify("No position to lay the array at.", "warn")
-        return
-    laid = [item for item in iuss_arrays if item["kind"] == "DSS"]
-    sea = sea_depth_at(float(lat), float(long))
-    if len(laid) >= DSS_MOST:
-        notify(f"Only {DSS_MOST} DSS arrays can be out at once. Remove one first.", "warn")
-    elif sea is not None and sea < DSS_LEAST_SEA_M:
-        notify(f"Too shallow for DSS: {sea:.0f} m. It needs {DSS_LEAST_SEA_M:.0f} m.", "warn")
-    else:
-        number = next(n for n in range(1, DSS_MOST + 1) if not any(item["name"] == f"DSS {n}" for item in laid))
-        iuss_arrays.append(new_iuss_array(f"DSS {number}", (float(lat), float(long)), "DSS"))
-        save_iuss_section()
-        notify(f"DSS {number} laid. It listens for {DSS_LIFE_SECONDS / 3600:.0f} hours.", "info")
-
-
 def remove_dss(array):
-    global iuss_selected
     if array in iuss_arrays:
         iuss_arrays.remove(array)
-        iuss_selected = 0
         save_iuss_section()
-
-
-def toggle_dss_ping(array):
-    array["pinging"] = not array["pinging"]
-    array["pings"], array["echoes"] = [], []
-    save_iuss_section()
 
 
 def dss_pinging_near(contact):
     """A submarine this close to a pinging array knows it is being looked for."""
-    return iuss_enabled and any(
+    return any(
         item["pinging"] and haversine(*item["place"], contact.contact_lat, contact.contact_long) <= DSS_ALARM_NM
         for item in iuss_arrays if item["kind"] == "DSS"
     )
@@ -21154,9 +21604,8 @@ def save_iuss_section():
 
 def load_iuss(section):
     """Set up the arrays from the scenario, with nothing heard yet."""
-    global iuss_enabled, iuss_next_report, iuss_selected, iuss_next_array
+    global iuss_next_report, iuss_next_array
     section = section if isinstance(section, dict) else {}
-    iuss_enabled = bool(section.get("enabled", True))
     iuss_arrays[:] = [new_iuss_array(name, (lat_value, lon_value)) for name, lat_value, lon_value in iuss.load_arrays(section.get("arrays"))]
     for item in (section.get("dss") if isinstance(section.get("dss"), list) else [])[:DSS_MOST]:
         try:
@@ -21167,15 +21616,7 @@ def load_iuss(section):
             continue
     iuss_contacts.clear()
     iuss_pending.clear()
-    iuss_next_report, iuss_selected, iuss_next_array = None, 0, 0
-
-
-def set_iuss(enabled):
-    global iuss_enabled
-    iuss_enabled = enabled
-    if not enabled:
-        iuss_pending.clear()
-    save_iuss_section()
+    iuss_next_report, iuss_next_array = None, 0
 
 
 def iuss_sources():
@@ -21225,7 +21666,7 @@ def run_iuss_look(array, sources):
             if not surtass_ready(array, now):
                 return
             heading = array["heading"]
-        power, lines = iuss.look(iuss_arrivals(array, sources, now), iuss_random, heading)
+        _, lines = iuss.look(iuss_arrivals(array, sources, now), iuss_random, heading)
         if heading is not None:
             lines = iuss.both_sides(lines, heading)
         array["looks"] = (array["looks"] + [lines])[-IUSS_LOOKS:]
@@ -21233,8 +21674,6 @@ def run_iuss_look(array, sources):
         if array["pinging"]:
             array["pings"] = (array["pings"] + [iuss.ping(dss_echoes(array, sources, now), iuss_random)])[-DSS_PINGS_KEPT:]
             array["echoes"] = iuss.steady_echoes(array["pings"], array["tracks"])
-        row = np.clip((10.0 * np.log10(power) - 0.1) * 110.0, 1, 255)
-        array["gram"] = np.vstack((array["gram"][1:], row[None].astype(np.uint8)))
         array["count"] += 1
     except Exception as exc:
         print(f"[IUSS] {array['name']} failed: {exc}")
@@ -21327,7 +21766,7 @@ def send_iuss_report(report, now):
 def update_iuss():
     """Main loop: start the next look, and make and send reports."""
     global iuss_job, iuss_next_array, iuss_next_look, iuss_next_report
-    if not iuss_enabled or multiplayer_role == "JOIN" or (in_menu and not multiplayer_is_host_role()):
+    if multiplayer_role == "JOIN" or (in_menu and not multiplayer_is_host_role()):
         return
     now = time.time()
     update_surveillance_ships(now)
@@ -21349,86 +21788,6 @@ def update_iuss():
         send_iuss_report(iuss_pending.pop(0), now)
 
 
-def draw_iuss_messages(surface, top):
-    """The IUSS messages this aircraft has received, newest first."""
-    small = cached_sys_font(TAC_FONT, 13)
-    mono = cached_sys_font(TAC_FONT, 15)
-    surface.blit(small.render("RECEIVED MESSAGES", True, TAC_DIM), (24, top))
-    messages = [item for item in hf_received if item.get("iuss")]
-    if not messages:
-        surface.blit(mono.render("None yet.", True, TAC_DIM), (24, top + 24))
-    width, height = surface.get_size()
-    for index, item in enumerate(messages[:max(1, (height - TAC_STATUS_H - top - 24) // 32)]):
-        y = top + 22 + index * 32
-        when = datetime.datetime.fromtimestamp(item["start"], datetime.timezone.utc).strftime("%H%MZ")
-        _, status, colour = hf_state_of(item)
-        for text, x, text_colour in ((when, 24, TAC_TEXT), (status, 100, colour), (" ".join(hf_text(item).split()[:6]), 230, TAC_TEXT)):
-            surface.blit(mono.render(text, True, text_colour), (x, y + 6))
-        hf_draw_button(surface, pygame.Rect(width - 104, y, 80, 28), "DECRYPT", lambda i=item: hf_send_to_decrypt(i))
-
-
-def draw_iuss_page(surface):
-    hf_buttons.clear()
-    surface.fill(TAC_BG)
-    width, height = surface.get_size()
-    small = cached_sys_font(TAC_FONT, 13)
-    mono = cached_sys_font(TAC_FONT, 15)
-    title = cached_sys_font(TAC_FONT, 20, True).render("UNDERSEA SURVEILLANCE", True, TAC_TEXT)
-    surface.blit(title, (24, 50))
-    if player_is_submarine():
-        surface.blit(mono.render("NOT AVAILABLE IN A SUBMARINE.", True, TAC_AMBER), (24, 92))
-        return
-    if multiplayer_role == "JOIN":
-        surface.blit(mono.render(f"THE HOST RUNS THE ARRAYS. THEY REPORT ON HF, {IUSS_FREQUENCY_KHZ:.1f} kHz.", True, TAC_DIM), (24, 92))
-        draw_iuss_messages(surface, 130)
-        return
-
-    rect = pygame.Rect(24, 84, 84, 30)
-    hf_draw_button(surface, rect, "IUSS ON" if iuss_enabled else "IUSS OFF", lambda: set_iuss(not iuss_enabled))
-    if iuss_enabled:
-        pygame.draw.rect(surface, TAC_GREEN, rect, 2)
-        surface.blit(small.render(f"REPORTS ON HF, {IUSS_FREQUENCY_KHZ:.1f} kHz, ABOUT EVERY {IUSS_REPORT_SECONDS / 60:.0f} MINUTES IF ANYTHING IS HEARD", True, TAC_DIM), (124, 92))
-        hf_draw_button(surface, pygame.Rect(width - 24 - 110, 84, 110, 30), "LAY DSS HERE", lay_dss)
-
-    selected = min(iuss_selected, len(iuss_arrays) - 1)
-    for index, item in enumerate(iuss_arrays):
-        row = pygame.Rect(24, 126 + index * 26, width - 48, 26)
-        if index == selected:
-            pygame.draw.rect(surface, (36, 56, 78), row)
-        about = f"{abs(item['place'][0]):.1f}{'N' if item['place'][0] >= 0 else 'S'} {abs(item['place'][1]):.1f}{'E' if item['place'][1] >= 0 else 'W'}   {item['depth']:,.0f} M"
-        surface.blit(mono.render(item["name"], True, TAC_TEXT), (row.x + 10, row.y + 5))
-        surface.blit(small.render(about, True, TAC_DIM), (row.x + 150, row.y + 6))
-        if item["kind"] == "TOWED":
-            about = f"SURTASS   {'COURSE %03.0f' % (float(item['ship'].bearing) % 360)}   {item['state'] or 'LISTENING'}"
-        elif item["kind"] == "DSS":
-            left = max(0, DSS_LIFE_SECONDS - (time.time() - item["laid"]))
-            about = f"{left // 3600:.0f} H {left % 3600 // 60:02.0f} M LEFT   {'PINGING, %d ECHOES' % len(item['echoes']) if item['pinging'] else 'LISTENING'}"
-            hf_draw_button(surface, pygame.Rect(row.right - 158, row.y + 2, 76, 22), "PING OFF" if item["pinging"] else "PING", lambda a=item: toggle_dss_ping(a))
-            hf_draw_button(surface, pygame.Rect(row.right - 78, row.y + 2, 76, 22), "REMOVE", lambda a=item: remove_dss(a))
-        else:
-            about = ""
-        surface.blit(small.render(about, True, TAC_AMBER if item["state"] else TAC_DIM), (row.x + 380, row.y + 6))
-        hf_buttons.append((row.move(LEFT_PANEL_WIDTH, 0), lambda i=index: globals().update(iuss_selected=i)))
-    array = iuss_arrays[selected]
-
-    top = 126 + 26 * len(iuss_arrays) + 12
-    plot = pygame.Rect(24, top, width - 48, max(160, height - TAC_STATUS_H - top - 220))
-    key = (array["name"], array["count"], plot.size)
-    if iuss_plot_cache["key"] != key:
-        rows = np.repeat(array["gram"][-max(1, plot.height // 3):], 3, axis=0)[-plot.height:]
-        iuss_plot_cache.update(key=key, surface=history_picture(rows, 0.0, float(rows.shape[1]), plot.size))
-    surface.blit(iuss_plot_cache["surface"], plot)
-    pygame.draw.rect(surface, TAC_LINE, plot, 1)
-    span = iuss.HIGH_HZ - iuss.LOW_HZ
-    for hz in range(100, iuss.HIGH_HZ + 1, 100):
-        tick = plot.x + plot.width * (hz - iuss.LOW_HZ) / span
-        pygame.draw.line(surface, TAC_LINE, (tick, plot.bottom), (tick, plot.bottom + 4))
-        label = small.render(f"{hz} Hz", True, TAC_DIM)
-        surface.blit(label, (min(tick - label.get_width() / 2, plot.right - label.get_width()), plot.bottom + 5))
-
-    draw_iuss_messages(surface, plot.bottom + 34)
-
-
 # ---------------------------------------------------------------------------
 # Sea radar and IR camera
 # ---------------------------------------------------------------------------
@@ -21443,16 +21802,18 @@ XPLANE_WEATHER_DREFS = (
     ("air_c", "sim/weather/aircraft/temperature_ambient_deg_c"), ("vis_m", "sim/weather/aircraft/visibility_reported_sm"),
     ("rain", "sim/weather/aircraft/precipitation_on_aircraft_ratio"), ("zulu", "sim/time/zulu_time_sec"),
 )
-SEA_STATE_CHOICES = (None, 0, 1, 2, 3, 4, 5, 6)  # None: from the simulator's weather
+SEA_RADAR_RANGES = (0.5, 2, 5, 10, 20, 30, 60, 100, 150, 200)
+SEA_RADAR_FITTED = {"EH10": "BLUE KESTREL", "EH10ASAC": "CROWSNEST", "SK HAS5": "SEARCHWATER", "SK HAS6": "SEARCHWATER"}  # the rest get the P-8's
 SEA_RADAR_FPS = 15
 SEA_RADAR_SPOT_CELLS = (0.5, 1.0, 2.0, 4.0)
 IR_SEND_SECONDS = 0.1
 sea_weather = {}  # raw values from the simulator
 sea_weather_next, sea_weather_index = 0.0, 0
-sea_state_choice = None
+sea_radar_mode_on = None  # "MTI" or "PERISCOPE"
+sea_radar_nm = 60
 sea_radar_gain = 0.0
 sea_radar_filter = True
-sea_radar_library = ship_models.Library(msfs_model_packages)
+sea_radar_library = ship_models.Library(msfs_model_packages, xplane_fleet.triangles)
 sea_radar_models = {}  # (track, wanted model) -> title, so a ship keeps one model
 sea_radar_turbines = {}
 sea_radar_job = None  # the scan being worked out
@@ -21547,8 +21908,6 @@ def sea_conditions():
         wind = sea_radar.wind_for_height(sea_weather["wave_m"] * 2)
         wind_from = float(sea_weather.get("wave_from", wind_from))
     known = "wind_ms" in sea_weather or "wave_m" in sea_weather
-    if sea_state_choice is not None:
-        wind = sea_radar.wind_for_height(float(np.interp(sea_state_choice, range(len(sea_radar.SEA_HEIGHTS)), sea_radar.SEA_HEIGHTS)))
     surface = 11.0
     if lat is not None and long is not None:
         key = (round(float(lat), 1), round(float(long), 1))
@@ -21564,7 +21923,7 @@ def sea_conditions():
         vis *= 1609.344
     return {
         "wind_ms": max(0.0, min(30.0, wind)), "wind_from": wind_from % 360, "air_c": max(-30.0, min(45.0, air)), "sea_c": surface,
-        "rain": max(0.0, min(1.0, float(sea_weather.get("rain", 0.0)))), "vis_m": max(300.0, vis), "utc": utc, "known": known or sea_state_choice is not None,
+        "rain": max(0.0, min(1.0, float(sea_weather.get("rain", 0.0)))), "vis_m": max(300.0, vis), "utc": utc, "known": known,
     }
 
 
@@ -21582,8 +21941,12 @@ def sensors_usable():
 
 def radar_model_title(contact):
     """The model the simulator shows for a ship."""
+    if xplane == 1 and getattr(contact, "internal_type", "") == "Surface-Ship":
+        model = xplane_model_for_contact(contact)
+        if model is not None and model.parts:
+            return xplane_ships.PREFIX + model.title
     track = getattr(contact, "track_number", 0)
-    injected = ship_injections.get(track)
+    injected = ship_injections.get(track) if xplane != 1 else None
     if injected and injected.get("model_title"):
         return injected["model_title"]
     key = (track, ship_model_pick(contact), getattr(contact, "gaist_model_title", ""), getattr(contact, "internal_class", ""))
@@ -21626,21 +21989,22 @@ def ships_above_water():
 
 
 def metres_from_own(place_lat, place_lon, own):
-    return (place_lon - own[1]) * 111195.0 * math.cos(math.radians(own[0])), (place_lat - own[0]) * 111195.0
+    east_deg = (place_lon - own[1] + 180.0) % 360.0 - 180.0  # the short way, also across the 180 degree meridian
+    return east_deg * 111195.0 * math.cos(math.radians(own[0])), (place_lat - own[0]) * 111195.0
 
 
 def radar_things(own, range_m):
-    """Ships as (east, north, heading, title, kind); the models are loaded in the radar's own thread."""
+    """Ships as (east, north, heading, title, kind, knots); the models are loaded in the radar's own thread."""
     out = []
     for contact, title, kind in ships_above_water():
         east, north = metres_from_own(float(contact.contact_lat), float(contact.contact_long), own)
         if math.hypot(east, north) < range_m + 500:
-            out.append((east, north, float(getattr(contact, "bearing", 0) or 0), title, kind))
+            out.append((east, north, float(getattr(contact, "bearing", 0) or 0), title, kind, float(getattr(contact, "speed", 0) or 0)))
     return out
 
 
 def with_meshes(rows, own, range_m, wind_from, rng):
-    things = [{"east": e, "north": n, "heading": h, "mesh": sea_radar_library.get(title, kind)} for e, n, h, title, kind in rows]
+    things = [{"east": e, "north": n, "heading": h, "mesh": sea_radar_library.get(title, kind), "speed": knots} for e, n, h, title, kind, knots in rows]
     return things + sea_radar.turbine_things(wind_farms.near(*own, range_m), wind_from, rng, sea_radar_turbines)
 
 
@@ -21664,7 +22028,8 @@ def run_sea_radar_scan(job):
         things = with_meshes(job["ships"], own, reach, sea["wind_from"], rng)
         origin = (own[1] * 111195.0 * math.cos(math.radians(own[0])), own[0] * 111195.0)
         job["power"] = sea_radar.scan(
-            things, job["height"], reach, sea["wind_ms"], sea["wind_from"], sea["utc"] % 3600, radar_land(own, reach), sea["rain"], origin, rng)
+            things, job["height"], reach, sea["wind_ms"], sea["wind_from"], sea["utc"] % 3600, radar_land(own, reach), sea["rain"], origin, rng,
+            sea_radar.RADARS[job["setup"][0]], job["setup"][1])
     except Exception:
         job["error"] = traceback.format_exc()
     job["done"] = True
@@ -21676,7 +22041,7 @@ def run_sea_radar_spot(job):
         rng = np.random.default_rng()
         east, north = metres_from_own(job["lat"], job["lon"], own)
         things = with_meshes(job["ships"], own, math.hypot(east, north) + 3000, sea["wind_from"], rng)
-        job["power"] = sea_radar.spot(things, east, north, job["height"], job["cell"], sea["wind_ms"], sea["wind_from"], sea["utc"] % 3600, rng)
+        job["power"] = sea_radar.spot(things, east, north, job["height"], job["cell"], sea["wind_ms"], sea["wind_from"], sea["utc"] % 3600, rng, sea_radar.RADARS[job["radar"]])
         if job["power"] is not None:
             job["size"] = sea_radar.measure(job["power"], job["cell"])
     except Exception:
@@ -21685,7 +22050,31 @@ def run_sea_radar_spot(job):
 
 
 def sea_radar_range_m():
-    return radar_range_options[radar_range_index] * 1852.0
+    return sea_radar_nm * 1852.0
+
+
+def sea_radar_name():
+    return SEA_RADAR_FITTED.get(dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE), "AN/APY-10")
+
+
+def sea_radar_mode():
+    return sea_radar_mode_on if sea_radar_mode_on == sea_radar.RADARS[sea_radar_name()]["mode"] else None
+
+
+def sea_radar_ranges():
+    farthest = sea_radar.PERISCOPE_FARTHEST if sea_radar_mode() == "PERISCOPE" else sea_radar.RADARS[sea_radar_name()]["farthest"]
+    return [nm for nm in SEA_RADAR_RANGES if nm <= farthest]
+
+
+def step_sea_radar_range(way):
+    global sea_radar_nm
+    ranges = sea_radar_ranges()
+    sea_radar_nm = ranges[max(0, min(len(ranges) - 1, ranges.index(min(sea_radar_nm, ranges[-1])) + way))]
+
+
+def toggle_sea_radar_mode():
+    global sea_radar_mode_on
+    sea_radar_mode_on = None if sea_radar_mode() else sea_radar.RADARS[sea_radar_name()]["mode"]
 
 
 def update_sea_radar():
@@ -21695,26 +22084,28 @@ def update_sea_radar():
     passed, sea_radar_ticked = min(0.25, now - sea_radar_ticked), now
     if in_menu or display_mode != "SEA RADAR" or not sensors_usable():
         return
+    step_sea_radar_range(0)  # a change of radar or mode may have brought the farthest range in
     reach = sea_radar_range_m()
+    setup = (sea_radar_name(), sea_radar_mode(), reach)
     if sea_radar_job and sea_radar_job.get("done"):
         if "error" in sea_radar_job:
             print(sea_radar_job["error"])
             notify("The sea radar failed. See the console.", "error", "The sea radar failed")
-        elif sea_radar_job["range"] == reach:
+        elif sea_radar_job["setup"] == setup:
             sea_radar_scan = sea_radar_job
         sea_radar_job = None
     turn = 360.0 * passed / (1.2 if reach <= 10000 else 3.0)
     before, sea_radar_sweep = sea_radar_sweep, (sea_radar_sweep + turn) % 360
-    fresh = sea_radar_scan is None or sea_radar_scan["range"] != reach
+    fresh = sea_radar_scan is None or sea_radar_scan["setup"] != setup
     if sea_radar_job is None and (fresh or (before < 300 <= before + turn)):
         own = (float(lat), float(long))
-        sea_radar_job = {"place": own, "range": reach, "height": sensor_height_m(), "sea": sea_conditions(), "ships": radar_things(own, reach)}
+        sea_radar_job = {"setup": setup, "place": own, "range": reach, "height": sensor_height_m(), "sea": sea_conditions(), "ships": radar_things(own, reach)}
         Thread(target=run_sea_radar_scan, args=(sea_radar_job,), daemon=True).start()
-    if sea_radar_shown_range != reach:
+    if sea_radar_shown_range != setup:
         sea_radar_shown[:] = 0
-        sea_radar_shown_range = reach
+        sea_radar_shown_range = setup
         sea_radar_disc["key"] = None
-    if sea_radar_scan is not None and sea_radar_scan["range"] == reach:
+    if sea_radar_scan is not None and sea_radar_scan["setup"] == setup:
         look = (sea_radar_gain, sea_radar_filter)
         if sea_radar_scan.get("look") != look:
             sea_radar_scan["bright"] = (sea_radar.to_brightness(sea_radar_scan["power"], *look) * 255).astype(np.uint8)
@@ -21737,7 +22128,7 @@ def update_sea_radar_spot(now):
         spot["next"] = now + 1.0
         if "error" in job:
             print(job["error"])
-        elif job["cell"] == spot["cell"]:
+        elif job["cell"] == spot["cell"] and job["radar"] == sea_radar_name():
             spot.update(power=job["power"], size=job.get("size"), bearing=job["bearing"], picture=None, below=job["power"] is None)
             if spot["size"]:  # keep on the ship as it moves, going by its own echo
                 across, beyond = spot["size"][2:]
@@ -21749,7 +22140,7 @@ def update_sea_radar_spot(now):
         own = (float(lat), float(long))
         east, north = metres_from_own(spot["lat"], spot["lon"], own)
         spot["job"] = {
-            "place": own, "lat": spot["lat"], "lon": spot["lon"], "cell": spot["cell"], "height": sensor_height_m(), "sea": sea_conditions(),
+            "radar": sea_radar_name(), "place": own, "lat": spot["lat"], "lon": spot["lon"], "cell": spot["cell"], "height": sensor_height_m(), "sea": sea_conditions(),
             "ships": [row for row in radar_things(own, 2e5) if math.hypot(row[0] - east, row[1] - north) < 4000], "bearing": math.degrees(math.atan2(east, north)),
         }
         Thread(target=run_sea_radar_spot, args=(spot["job"],), daemon=True).start()
@@ -21774,11 +22165,6 @@ def close_sea_radar_spot():
 def step_sea_radar_spot(way):
     index = SEA_RADAR_SPOT_CELLS.index(sea_radar_spot["cell"]) + way
     sea_radar_spot.update(cell=SEA_RADAR_SPOT_CELLS[max(0, min(len(SEA_RADAR_SPOT_CELLS) - 1, index))], next=0.0)
-
-
-def step_sea_state():
-    global sea_state_choice
-    sea_state_choice = SEA_STATE_CHOICES[(SEA_STATE_CHOICES.index(sea_state_choice) + 1) % len(SEA_STATE_CHOICES)]
 
 
 def sea_radar_point(position):
@@ -21835,11 +22221,14 @@ def draw_sea_radar_page(surface):
     sea = sea_conditions()
     state = round(sea_radar.sea_state(sea_radar.wave_height(sea["wind_ms"])))
     x = 12
+    radar, mode = sea_radar.RADARS[sea_radar_name()], sea_radar_mode()
     for label, wide, action, lit in (
+        *(((radar["mode"], 88, toggle_sea_radar_mode, mode is not None),) if radar["mode"] else ()),
+        ("RANGE -", 68, lambda: step_sea_radar_range(-1), False),
+        ("RANGE +", 68, lambda: step_sea_radar_range(1), False),
         ("GAIN -", 60, lambda: globals().update(sea_radar_gain=max(-20.0, sea_radar_gain - 2)), False),
         ("GAIN +", 60, lambda: globals().update(sea_radar_gain=min(20.0, sea_radar_gain + 2)), False),
         ("SEA FILTER", 88, lambda: globals().update(sea_radar_filter=not sea_radar_filter), sea_radar_filter),
-        (f"SEA STATE {state} {'AUTO' if sea_state_choice is None else 'SET'}", 140, step_sea_state, sea_state_choice is not None),
         ("IR CAMERA", 84, start_ir_camera, ir_process is not None),
     ):
         rect = pygame.Rect(x, TAC_BAR_H + 8, wide, 26)
@@ -21847,8 +22236,9 @@ def draw_sea_radar_page(surface):
         if lit:
             pygame.draw.rect(surface, TAC_GREEN, rect, 1)
         x = rect.right + 6
-    about = f"GAIN {sea_radar_gain:+.0f}   WIND {sea['wind_from']:03.0f}/{sea['wind_ms'] * 1.94384:.0f} KT" + ("" if sea["known"] else " (GUESS)")
-    surface.blit(small.render(about, True, TAC_DIM), (x + 8, TAC_BAR_H + 14))
+    about = f"{sea_radar_name()}   {sea_radar_nm:g} NM   GAIN {sea_radar_gain:+.0f}   SEA STATE {state}   WIND {sea['wind_from']:03.0f}/{sea['wind_ms'] * 1.94384:.0f} KT" + ("" if sea["known"] else " (EST)")
+    about = small.render(about, True, TAC_DIM)
+    surface.blit(about, (width - 12 - about.get_width(), TAC_BAR_H + 42))
 
     top, bottom = TAC_BAR_H + 44, height - TAC_STATUS_H - 8
     spot = sea_radar_spot
@@ -21860,7 +22250,7 @@ def draw_sea_radar_page(surface):
     draw_sea_radar_disc(surface, centre, radius, up)
     for ring in (0.25, 0.5, 0.75, 1.0):
         pygame.draw.circle(surface, (44, 74, 58), centre, int(radius * ring), 1)
-        surface.blit(small.render(f"{radar_range_options[radar_range_index] * ring:g}", True, (110, 160, 126)), (centre[0] + 4, centre[1] - int(radius * ring) + 2))
+        surface.blit(small.render(f"{sea_radar_nm * ring:g}", True, (110, 160, 126)), (centre[0] + 4, centre[1] - int(radius * ring) + 2))
     for mark in range(0, 360, 30):
         a = math.radians(mark - up)
         text = small.render(f"{mark:03d}", True, TAC_DIM)
@@ -21886,7 +22276,7 @@ def draw_sea_radar_page(surface):
         mark_place(ir_look, TAC_RED, False)
     cursor = internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0)
     under = sea_radar_point(cursor)
-    text = "CLICK AN ECHO FOR A CLOSE LOOK"
+    text = ""
     if under:
         text = f"BRG {haversine_bearing(float(lat), float(long), *under) % 360:03.0f}   RNG {haversine(float(lat), float(long), *under):.1f} NM"
     surface.blit(small.render(text, True, TAC_DIM), (12, top - 2))
@@ -21916,11 +22306,9 @@ def draw_sea_radar_spot(surface, panel):
     pygame.draw.rect(surface, TAC_LINE, box, 1)
     x, y = box.right + 20, panel.y + 12
     away, bearing = haversine(float(lat), float(long), spot["lat"], spot["lon"]), haversine_bearing(float(lat), float(long), spot["lat"], spot["lon"]) % 360
-    size = spot["size"]
     lines = [
         ("CLOSE LOOK", TAC_TEXT), (f"BRG {bearing:03.0f}   RNG {away:.1f} NM", TAC_TEXT), (f"{spot['lat']:.4f} {spot['lon']:.4f}", TAC_DIM),
-        (f"PICTURE {sea_radar.SPOT_SIZE * spot['cell']:.0f} M ACROSS", TAC_DIM), ("RADAR IS BELOW, SHADOWS FALL UPWARD", TAC_DIM), ("", TAC_DIM),
-        (f"MEASURED LENGTH ABOUT {size[0]:.0f} M" if size else "NOTHING CLEAR TO MEASURE", TAC_GREEN if size else TAC_AMBER),
+        (f"PICTURE {sea_radar.SPOT_SIZE * spot['cell']:.0f} M ACROSS", TAC_DIM),
     ]
     for text, colour in lines:
         surface.blit(mono.render(text, True, colour), (x, y))
@@ -21928,7 +22316,7 @@ def draw_sea_radar_spot(surface, panel):
     y += 10
     for label, wide, action in (
         ("CLOSER", 74, lambda: step_sea_radar_spot(-1)), ("WIDER", 74, lambda: step_sea_radar_spot(1)),
-        ("POINT IR HERE", 116, lambda: slew_ir_camera(spot["lat"], spot["lon"])), ("CLOSE", 66, close_sea_radar_spot),
+        ("SLEW IR", 80, lambda: slew_ir_camera(spot["lat"], spot["lon"])), ("CLOSE", 66, close_sea_radar_spot),
     ):
         rect = pygame.Rect(x, y, wide, 28)
         hf_draw_button(surface, rect, label, action)
@@ -21941,7 +22329,6 @@ def start_ir_camera():
     """Open the camera's window. If it is open already, this does nothing."""
     global ir_process, ir_socket, ir_address, ir_heard, ir_ready
     if ir_process is not None and ir_process.poll() is None:
-        notify("The IR camera is open in its own window.", "info", "The IR camera")
         return
     if ir_socket is None:
         ir_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -21955,7 +22342,6 @@ def start_ir_camera():
         notify(f"The IR camera did not start: {exc}", "error", "The IR camera")
         return
     ir_address, ir_heard, ir_ready = None, time.time(), False
-    notify("The IR camera is opening in its own window.", "info", "The IR camera")
 
 
 def slew_ir_camera(place_lat, place_lon):
@@ -21978,16 +22364,20 @@ def ir_camera_state(packages=False):
     for contact, title, kind in ships_above_water():
         east, north = metres_from_own(float(contact.contact_lat), float(contact.contact_long), own)
         ships.append((math.hypot(east, north), {
-            "id": int(getattr(contact, "track_number", 0) or 0), "model": title, "kind": kind, "lat": round(float(contact.contact_lat), 6),
-            "lon": round(float(contact.contact_long), 6), "hdg": round(float(getattr(contact, "bearing", 0) or 0), 1), "kt": round(float(getattr(contact, "speed", 0) or 0), 1),
+            "id": int(getattr(contact, "track_number", 0) or 0), "model": title, "kind": kind, "lat": round(float(contact.contact_lat), 7),
+            "lon": round(float(contact.contact_long), 7), "hdg": round(float(getattr(contact, "bearing", 0) or 0), 2), "kt": round(float(getattr(contact, "speed", 0) or 0), 2),
         }))
     ships.sort(key=lambda row: row[0])
     state = {
         "lat": own[0], "lon": own[1], "alt_m": sensor_height_m(), "hdg": float(hdg or 0), "wind_ms": sea["wind_ms"], "wind_from": sea["wind_from"],
         "air_c": sea["air_c"], "sea_c": sea["sea_c"], "utc": sea["utc"], "rain": sea["rain"], "vis_m": sea["vis_m"], "ships": [ship for _, ship in ships[:120]],
+        # On the aircraft in MSFS, the camera reads its own place from the simulator every frame (sim_feed.py).
+        "aircraft": xplane != 1 and not player_is_ship_or_sub(),
     }
     if ir_slew[0]:
         state["slew"] = list(ir_slew)
+    if xplane == 1:
+        state["xplane"] = xplane_fleet.root
     if packages:
         state["packages"] = msfs_model_packages()
     return state
@@ -22052,6 +22442,13 @@ mad_mark_count = 0
 mad_marks_visible = True
 mad_lamp_until = 0.0
 mad_cheat = mad_cheat_quiet = False
+mad_unlocked = mad_asking = mad_wrong = False  # the password is asked for once each time vASW runs
+mad_password_entry = pygame_gui.elements.UITextEntryLine(
+    relative_rect=pygame.Rect((LEFT_PANEL_WIDTH + 678, 294), (160, 30)), manager=manager
+)
+mad_password_entry.set_text_hidden(True)
+mad_password_entry.hide()
+register_ui_element(mad_password_entry, mad_password_entry.relative_rect)
 mad_cheat_boost = 1.0
 mad_test_sub = None
 mad_tone_sound = make_alert_sound(hf_audio.alert_tone(ALERT_RATE, ((1000, 0.5),)))  # 1 kHz
@@ -22063,7 +22460,42 @@ def mad_fitted():
 
 def mad_cheating():
     """Never in somebody else's game."""
-    return mad_cheat and multiplayer_role != "JOIN"
+    return mad_cheat and mad_unlocked and multiplayer_role != "JOIN"
+
+
+def press_mad_cheat():
+    global mad_cheat, mad_asking, mad_wrong
+    if mad_unlocked:
+        mad_cheat = not mad_cheat
+    else:
+        mad_asking, mad_wrong = not mad_asking, False
+
+
+def try_mad_password():
+    global mad_cheat, mad_unlocked, mad_asking, mad_wrong
+    if not mad_asking:
+        return
+    if mad.password_fits(mad_password_entry.get_text()):
+        mad_unlocked = mad_cheat = True
+        mad_asking = mad_wrong = False
+    else:
+        mad_wrong = True
+        mad_password_entry.set_text("")
+        manager.set_focus_set({mad_password_entry})
+
+
+def sync_mad_password():
+    """The text box is only there while the password is asked for."""
+    global mad_asking
+    mad_asking = mad_asking and display_mode == "MAD" and not in_menu and mad_fitted() and multiplayer_role != "JOIN"
+    if bool(mad_password_entry.visible) != mad_asking:
+        mad_password_entry.set_text("")
+        if mad_asking:
+            mad_password_entry.show()
+            manager.set_focus_set({mad_password_entry})
+        else:
+            mad_password_entry.unfocus()
+            mad_password_entry.hide()
 
 
 def mad_things(near=True):
@@ -22095,6 +22527,7 @@ def mad_things(near=True):
 
 def update_mad():
     """Main loop: take the readings due, and mark what is found."""
+    sync_mad_password()
     height = aircraft_height_ft()
     if in_menu or not mad_power or not mad_fitted() or lat is None or long is None or height is None:
         return
@@ -22305,7 +22738,7 @@ def draw_mad_panel(surface, panel, now):
     draw_mad_push(surface, pygame.Rect(panel.x + 762, panel.y + 62, 154, 52), "MARK", (150, 34, 30), mark_mad_now)
     draw_mad_push(surface, pygame.Rect(panel.x + 762, panel.y + 126, 154, 30), "CLEAR MARKS", (52, 56, 60), clear_mad_marks)
     if multiplayer_role != "JOIN":
-        draw_mad_push(surface, pygame.Rect(panel.x + 762, panel.y + 168, 154, 30), "CHEAT ON" if mad_cheat else "CHEAT OFF", (150, 44, 136) if mad_cheat else (52, 56, 60), lambda: globals().update(mad_cheat=not mad_cheat))
+        draw_mad_push(surface, pygame.Rect(panel.x + 762, panel.y + 168, 154, 30), "CHEAT ON" if mad_cheat else "CHEAT OFF", (150, 44, 136) if mad_cheat else (52, 56, 60), press_mad_cheat)
 
 
 def draw_mad_chart(surface, frame, now):
@@ -22440,17 +22873,25 @@ def draw_mad_page(surface):
         draw_mad_cheats(surface, pygame.Rect(12, bottom - 144, width - 24, 144))
         bottom -= 152
     draw_mad_chart(surface, pygame.Rect(12, panel.bottom + 8, width - 24, bottom - panel.bottom - 8), now)
+    if mad_asking:
+        box = pygame.Rect(mad_password_entry.relative_rect.x - LEFT_PANEL_WIDTH - 130, mad_password_entry.relative_rect.y - 8, 380, 46)
+        pygame.draw.rect(surface, TAC_PANEL, box)
+        pygame.draw.rect(surface, MAD_CHEAT_COLOUR, box, 1)
+        wrong = mad_wrong and not mad_password_entry.get_text()
+        surface.blit(cached_sys_font(TAC_FONT, 13).render("WRONG PASSWORD" if wrong else "PASSWORD", True, TAC_RED if wrong else TAC_TEXT), (box.x + 10, box.y + 16))
+        hf_draw_button(surface, pygame.Rect(box.x + 298, box.y + 8, 34, 30), "OK", try_mad_password)
+        hf_draw_button(surface, pygame.Rect(box.x + 338, box.y + 8, 34, 30), "X", press_mad_cheat)
 
 
 TOP_BAR_BUTTONS = (
     (radar_orientation_button, 88), (radar_range_button, 72),
     (map_mode_button, 54), (radar_mode_button, 64),
-    (hf_receivers_button, 112), (hf_decrypt_mode_button, 100), (hf_orders_mode_button, 68), (vlf_mode_button, 84), (dipper_mode_button, 66), (iuss_mode_button, 48),
-    (bearing_lines_button, 88), (ship_inject_button, 124), (settings_button, 48),
+    (hf_receivers_button, 112), (hf_decrypt_mode_button, 100), (hf_orders_mode_button, 68), (vlf_mode_button, 84), (dipper_mode_button, 66),
+    (bearing_lines_button, 88), (ship_inject_button, 124), (settings_button, 78),
 )
 TOP_BAR_CLOCK_W = 112
 settings_base_rects = [(element, element.relative_rect.copy()) for element in settings_elements]
-settings_button.set_text("SET")
+settings_button.set_text("SETTINGS")
 
 
 def layout_game_bars():
@@ -22474,8 +22915,10 @@ def point_over_game_bars(position):
 
 
 def sim_link_status():
+    if crew_position is not None:
+        return ("CREW POSITION", TAC_GREEN)
     if xplane == 1:
-        return ("X-PLANE LINKED", TAC_GREEN) if last_xplane_data is not None else ("X-PLANE NOT LINKED", TAC_RED)
+        return ("X-PLANE LINKED", TAC_GREEN) if xplane_sim.live() or last_xplane_data is not None else ("X-PLANE NOT LINKED", TAC_RED)
     linked = globals().get("sm") is not None and not getattr(globals().get("sm"), "quit", 0)
     return ("MSFS LINKED", TAC_GREEN) if linked else ("MSFS NOT LINKED", TAC_RED)
 
@@ -22493,6 +22936,8 @@ def draw_game_bars(surface):
         items.append(("SOLO", TAC_DIM))
     else:
         items.append((f"{multiplayer_role} {len(multiplayer_peers) + 1}", TAC_BLUE))
+        if in_crew():
+            items.append((f"CREW {len(crewmates()) + 1}", TAC_BLUE))
     if multiplayer_role != "JOIN":
         if not website_ships_settings()["enabled"]:
             items.append(("SHIPS LOCAL", TAC_DIM))
@@ -22568,6 +23013,7 @@ layout_game_bars()
 # --- SIM OBJECT picker: which installed model a ship uses in your own simulator ---
 SIM_OBJECT_ROW_H = 28
 SIM_OBJECT_PACKS = ("ALL", "GAIST", "SEAFRONT", "MILTECH", "OTHER")
+SIM_OBJECT_XPLANE_PACKS = ("ALL", "X-PLANE", "ADD-ON")
 sim_object_track = None  # the ship being changed; None means the picker is closed
 sim_object_query = ""
 sim_object_pack = "ALL"
@@ -22578,13 +23024,13 @@ sim_object_shown = (None, [])
 
 def open_sim_object_picker(contact):
     global sim_object_track, sim_object_query, sim_object_pack, sim_object_scroll
-    if xplane != 0:
-        notify("SIM OBJECT is only for MSFS.", "warn")
-        return
     sim_object_track = contact.track_number
     sim_object_query, sim_object_pack, sim_object_scroll = "", "ALL", 0
     sim_object_hits.clear()
-    start_sim_object_scan()
+    if xplane == 1:
+        xplane_fleet.scan(xplane_fleet.wanted)
+    else:
+        start_sim_object_scan()
 
 
 def close_sim_object_picker():
@@ -22596,7 +23042,14 @@ def sim_object_contact():
     return next((contact for contact in contacts if contact.track_number == sim_object_track), None)
 
 
+def sim_objects():
+    """[(title, package)] of every ship in the simulator in use."""
+    return installed_sim_objects if xplane != 1 else xplane_fleet.titles
+
+
 def sim_object_pack_of(package):
+    if xplane == 1:
+        return "X-PLANE" if package == "X-Plane" else "ADD-ON"
     name = package.lower()
     for pack, words in (("GAIST", ("gaist",)), ("SEAFRONT", ("seafront",)), ("MILTECH", ("miltech",))):
         if any(word in name for word in words):
@@ -22606,11 +23059,11 @@ def sim_object_pack_of(package):
 
 def sim_object_matches():
     global sim_object_shown
-    key = (id(installed_sim_objects), sim_object_query, sim_object_pack)
+    key = (id(sim_objects()), sim_object_query, sim_object_pack)
     if sim_object_shown[0] != key:
         words = sim_object_query.casefold().split()
         sim_object_shown = (key, [
-            (title, package) for title, package in installed_sim_objects
+            (title, package) for title, package in sim_objects()
             if sim_object_pack in ("ALL", sim_object_pack_of(package))
             and all(word in title.casefold() for word in words)
         ])
@@ -22661,8 +23114,8 @@ def draw_sim_object_picker(surface):
     surface.blit(cached_sys_font(TAC_FONT, 19, True).render(f"SIM OBJECT  TRACK {contact.track_number}", True, TAC_TEXT), (x, y + 14))
     button(pygame.Rect(panel.right - 90, y + 12, 70, 28), "CLOSE", close_sim_object_picker)
     current = ship_model_pick(contact)
-    surface.blit(small.render(fit_text(small, f"Now: {current or 'Auto'}. Only changes your simulator.", width), True, TAC_DIM), (x, y + 48))
-    for index, pack in enumerate(SIM_OBJECT_PACKS):
+    surface.blit(small.render(fit_text(small, f"Now: {current or 'Auto'}", width), True, TAC_DIM), (x, y + 48))
+    for index, pack in enumerate(SIM_OBJECT_PACKS if xplane != 1 else SIM_OBJECT_XPLANE_PACKS):
         button(pygame.Rect(x + index * 108, y + 76, 100, 28), pack, lambda p=pack: set_sim_object_pack(p), pack == sim_object_pack)
     button(pygame.Rect(panel.right - 150, y + 76, 130, 28), "USE AUTO", lambda: pick_sim_object("Auto"), not current)
     box = pygame.Rect(x, y + 114, width, 30)
@@ -22676,7 +23129,10 @@ def draw_sim_object_picker(surface):
     visible = area.height // SIM_OBJECT_ROW_H
     sim_object_scroll = max(0, min(sim_object_scroll, len(matches) - visible))
     if not matches:
-        if installed_sim_objects_scanning and not installed_sim_objects:
+        if xplane == 1:
+            reading = xplane_fleet.scanning or not xplane_fleet.scanned
+            empty = "Reading X-Plane's ships..." if reading and not sim_objects() else "Nothing found." if sim_objects() else xplane_fleet.problem or "No ships found in X-Plane."
+        elif installed_sim_objects_scanning and not installed_sim_objects:
             empty = "Reading your Community folder..."
         else:
             empty = "Nothing found." if installed_sim_objects else "No boats found in your MSFS Community folder."
@@ -22690,10 +23146,10 @@ def draw_sim_object_picker(surface):
         surface.blit(small.render(fit_text(small, package, 280), True, TAC_DIM), (row.x + 432, row.y + 6))
         sim_object_hits.append((row, lambda t=title: pick_sim_object(t)))
     if matches:
-        footer = f"{sim_object_scroll + 1}-{min(len(matches), sim_object_scroll + visible)} of {len(matches)}. Scroll for more."
+        footer = f"{sim_object_scroll + 1}-{min(len(matches), sim_object_scroll + visible)} of {len(matches)}"
         surface.blit(small.render(footer, True, TAC_DIM), (x, panel.bottom - 30))
     if not ship_injection_enabled:
-        note = small.render("SHIPS is off. Turn it on to see ships in MSFS.", True, TAC_AMBER)
+        note = small.render("SHIPS is off", True, TAC_AMBER)
         surface.blit(note, (panel.right - 20 - note.get_width(), panel.bottom - 30))
 
 
@@ -22743,12 +23199,21 @@ def injector_ships():
 
 def injector_ship_status(contact):
     """(text, colour) describing whether this ship is in the simulator."""
-    if not gaist_model_title_for_contact(contact):
+    if xplane == 1 and not xplane_fleet.scanned:
+        return "Reading X-Plane's ships", MENU_MUTED_TEXT
+    if not sim_model_title(contact):
         return "No model: pick one", MENU_WARN
     if not ship_injection_enabled:
         return "Off", MENU_MUTED_TEXT
     if xplane == 1:
-        return "Sent to X-Plane", MENU_OK
+        if not xplane_sim.live():
+            return ("Waiting for X-Plane" if xplane_plugin_installed() else "Plugin not in X-Plane"), MENU_WARN
+        injection = ship_injections.get(contact.track_number)
+        if injection is None:
+            return "Waiting", MENU_MUTED_TEXT
+        if injection["failed"]:
+            return "Failed: click to retry", NOTIFY_COLOURS["error"][0]
+        return ("In X-Plane", MENU_OK) if injection["object_id"] is not None else ("Adding...", MENU_MUTED_TEXT)
     if sm is None:
         return "Waiting for MSFS", MENU_WARN
     injection = ship_injections.get(contact.track_number)
@@ -22816,9 +23281,8 @@ def run_ship_injector():
         global ship_injection_enabled
         ship_injection_enabled = not ship_injection_enabled
         if not ship_injection_enabled:
-            if sm is not None:
+            if sm is not None or xplane == 1:
                 remove_all_injected_ships()
-            clear_xplane_ship_export()
 
     def start_picking(ship):
         nonlocal picking, query, scroll
@@ -22882,6 +23346,7 @@ def run_ship_injector():
                     contact.move(dt)
         try:
             if xplane == 1:
+                update_xplane_link()
                 update_ship_injections()
             elif ship_injection_enabled:
                 if sm is not None and getattr(sm, "quit", 0):
@@ -22930,7 +23395,7 @@ def run_ship_injector():
             scroll = max(0, min(scroll, max(0, len(ships) * INJECTOR_ROW_H - area.height)))
             screen.set_clip(area)
             if not ships:
-                empty = "No ships yet. Add some on the website map." if injector_source == "WEBSITE" else "No ships in the config file."
+                empty = "No ships"
                 screen.blit(menu_font(14).render(empty, True, MENU_MUTED_TEXT), (area.x, area.y + 8))
             for index, ship in enumerate(ships):
                 row = pygame.Rect(area.x, area.y + index * INJECTOR_ROW_H - scroll, area.width, INJECTOR_ROW_H - 8)
@@ -22939,7 +23404,7 @@ def run_ship_injector():
                 pygame.draw.rect(screen, MENU_PANEL_BG, row)
                 pygame.draw.rect(screen, MENU_PANEL_BORDER, row, width=1)
                 text_w = row.width - 180
-                model = gaist_model_title_for_contact(ship) or "none"
+                model = sim_model_title(ship) or "none"
                 picked = bool(ship_model_pick(ship))
                 lines = (
                     (menu_font(14, bold=True), str(ship.name), MENU_TITLE_TEXT),
@@ -22972,10 +23437,11 @@ def run_ship_injector():
                 (box.x + 10, box.y + 6)
             )
             titles = [
-                name for name in model_options_for_contact(picking.internal_type, picking.internal_class, MODEL_LIBRARY_ALL)
-                if query.casefold() in name.casefold()
+                name.removeprefix(xplane_ships.PREFIX)
+                for name in model_options_for_contact(picking.internal_type, picking.internal_class, MODEL_LIBRARY_ALL)
+                if query.casefold() in name.removeprefix(xplane_ships.PREFIX).casefold()
             ]
-            count = f"{len(titles)} model{'s' if len(titles) != 1 else ''}. Auto lets vASW choose."
+            count = f"{len(titles)} model{'s' if len(titles) != 1 else ''}"
             screen.blit(menu_font(12).render(count, True, MENU_MUTED_TEXT), (16, 94))
             area = pygame.Rect(16, 118, width - 32, height - 134)
             scroll = max(0, min(scroll, max(0, len(titles) * INJECTOR_PICK_ROW_H - area.height)))
@@ -22991,12 +23457,11 @@ def run_ship_injector():
 
     # Leave the simulator as it was before the injector opened.
     if not old_injection:
-        if sm is not None:
+        if sm is not None or xplane == 1:
             try:
                 remove_all_injected_ships()
             except OSError:
                 injector_lose_msfs()
-        clear_xplane_ship_export()
     ship_injection_enabled = old_injection
     injector_source = None
     sync_ship_inject_button_style()
@@ -23023,6 +23488,8 @@ if any(arg.lower() == "--injector" for arg in sys.argv[1:]):
     run_ship_injector()  # start straight in the small client
 while running:
     process_server_commands()
+    update_p8_cockpit()
+    cockpit_feed.update(tactical_feed_snapshot)
     maybe_server_contact_autosave()
     maybe_write_crash_recovery_snapshot()
     if state == STATE_MENU:
@@ -23040,42 +23507,33 @@ while running:
 
 
 
+    if xplane == 1:
+        update_xplane_link()
+    own_position_live = False
     if not player_is_ship_or_sub():
-        # Refresh the live aircraft position. X-Plane writes a JSON file, so throttle
-        # disk reads to avoid doing file I/O 60 times per second.
         if xplane == 1:
-            now = time.time()
-            if now - last_xplane_read_time >= xplane_read_interval:
-                last_xplane_read_time = now
-                try:
-                    if os.path.getsize(json_path) > 0:
-                        with open(json_path, 'r') as f:
-                            last_xplane_data = json.load(f)
-                except (OSError, json.JSONDecodeError):
-                    # The simulator may be writing the file at this exact moment.
-                    # Keep using the last good position instead of stalling the UI.
-                    pass
-
-            if last_xplane_data is not None:
-                lat = last_xplane_data["latitude"]
-                long = last_xplane_data["longitude"]
-                alt = last_xplane_data["altitude_ft"]
-                hdg = last_xplane_data["heading_true"]
+            own_position_live = read_xplane_position()
         else:
             # The simulator may be started after vASW.
             if aq is None and not in_menu and time.time() >= next_msfs_connect:
                 next_msfs_connect = time.time() + INJECTOR_RECONNECT_SECONDS
                 ensure_msfs_connection()
             if aq:
-                sim_lat = aq.get("PLANE_LATITUDE")
-                sim_long = aq.get("PLANE_LONGITUDE")
-                sim_hdg = aq.get("PLANE_HEADING_DEGREES_TRUE")
-                sim_alt = aq.get("INDICATED_ALTITUDE")
-                sim_plane_alt = aq.get("PLANE_ALTITUDE")
-                sim_groundspeed = aq.get("GROUND_VELOCITY")
+                try:
+                    sim_lat = aq.get("PLANE_LATITUDE")
+                    sim_long = aq.get("PLANE_LONGITUDE")
+                    sim_hdg = aq.get("PLANE_HEADING_DEGREES_TRUE")
+                    sim_alt = aq.get("INDICATED_ALTITUDE")
+                    sim_plane_alt = aq.get("PLANE_ALTITUDE")
+                    sim_groundspeed = aq.get("GROUND_VELOCITY")
+                except OSError as exc:  # MSFS was closed
+                    print(f"Lost the connection to MSFS: {exc}")
+                    injector_lose_msfs()
+                    sim_lat = sim_long = sim_hdg = sim_alt = sim_plane_alt = sim_groundspeed = None
                 if sim_lat is not None and sim_long is not None:
                     lat = sim_lat
                     long = sim_long
+                    own_position_live = not getattr(sm, "quit", 0)
                 if sim_alt is not None:
                     alt = sim_alt
                 if sim_plane_alt is not None:
@@ -23095,7 +23553,9 @@ while running:
 
 
 
+        follow_crew_aircraft()
     else:
+        crew_position = None
         update_ship_sub_ownship(dt)
 
     if not update_check_started and time.time() >= update_check_start_time:
@@ -23149,11 +23609,7 @@ while running:
         if event.type == pygame.MOUSEWHEEL:
             mouse_pos = pygame.mouse.get_pos()
             if not scroll_contact_define_container(event.y, mouse_pos) and not point_over_visible_ui(mouse_pos):
-                if event.y > 0:
-                    map_layer.zoom = min(500, map_layer.zoom * 1.3)
-                elif event.y < 0:
-                    map_layer.zoom = max(1, map_layer.zoom / 1.3)
-                map_group.center((map_centre_x, map_centre_y))
+                step_map_zoom((event.y > 0) - (event.y < 0))
 
         if event.type == pygame.MOUSEBUTTONDOWN:
             handled_search_pattern_chord = False
@@ -23233,12 +23689,10 @@ while running:
             if event.button in (4, 5) and scroll_contact_define_container(1 if event.button == 4 else -1, event.pos):
                 pass
             elif event.button == 4:  # scroll up
-                map_layer.zoom = min(500,map_layer.zoom*1.3)
-                map_group.center((map_centre_x,map_centre_y))
+                step_map_zoom(1)
 
             elif event.button == 5:  # scroll down
-                map_layer.zoom = max(1,map_layer.zoom/1.3)
-                map_group.center((map_centre_x,map_centre_y))
+                step_map_zoom(-1)
 
         if event.type == pygame.MOUSEBUTTONUP:
             if event.button == 1:
@@ -23380,6 +23834,8 @@ while running:
                 apply_nav_command_entries(format_fields=False)
 
         if event.type == pygame_gui.UI_TEXT_ENTRY_FINISHED:
+            if event.ui_element == mad_password_entry:
+                try_mad_password()
             if event.ui_element == hf_tune_entry:
                 try:
                     hf_tune(hf_tune_entry.get_text())
@@ -23540,13 +23996,11 @@ while running:
                 sync_multiplayer_menu_status()
                 sync_settings_fields()
             if event.ui_element == settings_callsign_entry:
-                MULTIPLAYER_CALLSIGN = sanitize_multiplayer_callsign(settings_callsign_entry.get_text())
-                settings_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
-                multiplayer_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
-                sync_multiplayer_menu_status()
-                sync_settings_fields()
+                set_own_callsign(settings_callsign_entry.get_text())
 
         if event.type == pygame_gui.UI_DROP_DOWN_MENU_CHANGED:
+            if event.ui_element == multiplayer_crew_dropdown:
+                set_multi_crew(dropdown_value(event.text) == "ON")
             if event.ui_element == multiplayer_role_dropdown:
                 set_multiplayer_role(dropdown_value(event.text))
                 sync_settings_fields()
@@ -23584,7 +24038,7 @@ while running:
                 sync_settings_fields()
             if event.ui_element == settings_aircraft_dropdown:
                 MULTIPLAYER_AIRCRAFT_TYPE = dropdown_value(event.text)
-                multiplayer_aircraft_dropdown.selected_option = event.text
+                show_dropdown_choice(multiplayer_aircraft_dropdown, MULTIPLAYER_AIRCRAFT_TYPE)
                 sync_multiplayer_menu_status()
                 sync_settings_fields()
             for row in contact_define_row_array:
@@ -23619,6 +24073,9 @@ while running:
             if event.ui_element == settings_button:
                 sync_settings_fields()
                 set_settings_panel_visible(not settings_panel_visible)
+                sync_multi_crew_button_style()
+            if event.ui_element == settings_crew_button:
+                set_multi_crew(not multi_crew_on)
             if event.ui_element == token_save_button:
                 save_tokens()
             for token_name, token_button in token_clear_buttons.items():
@@ -23674,8 +24131,6 @@ while running:
                 open_hf_tab("DOWNLINK")
             if event.ui_element == dipper_mode_button:
                 open_hf_tab("DIPPER")
-            if event.ui_element == iuss_mode_button:
-                open_hf_tab("IUSS")
             if event.ui_element == hf_decrypt_button:
                 hf_run_decrypt()
             if event.ui_element == hf_clear_button:
@@ -23700,7 +24155,6 @@ while running:
                 ship_injection_enabled = not ship_injection_enabled
                 if not ship_injection_enabled:
                     remove_all_injected_ships()
-                    clear_xplane_ship_export()
                 sync_ship_inject_button_style()
             if event.ui_element == xbt_tab_button:
                 open_xbt_panel()
@@ -24210,57 +24664,7 @@ while running:
 
 
             if event.ui_element == launch_button:
-                if sono_selection != None:
-                    if not player_pos_known:
-                        notify("No position from the simulator yet, so nothing can be launched.", "warn")
-                        continue
-                    if sono_selection in DIPPER_SONARS:
-                        toggle_dipping_sonar()
-                        continue
-                    if not sonoArmed:
-                        notify("Nothing launched: press ARM first.", "warn")
-                        continue
-                    if multiplayer_role == "JOIN":
-                        if send_multiplayer_launch_request():
-                            if sono_selection in ("SSQ-53D(DIFAR)", "SSQ-62(DICASS)", "SSQ-36B(XBT)"):
-                                advance_displayed_channel_after_launch(displayed_channel)
-                            sonoArmed = False
-                            sync_arm_button_style()
-                        else:
-                            print("[MP] launch blocked: JOIN has no host link")
-                        continue
-                    
-                    if sono_selection == "SSQ-53D(DIFAR)":
-                        pending_sono_launch_channel = displayed_channel
-                        launch_channel = displayed_channel
-                        active_sonobuoy = False
-                        launch_sonobuoy()
-                        sonoArmed = False
-                        sync_arm_button_style()
-                        sono_timer_start = pygame.time.get_ticks()
-                        
-                        
-
-
-                    elif sono_selection == "SSQ-36B(XBT)":
-                        launch_xbt()
-                        sonoArmed = False
-                        sync_arm_button_style()
-                    elif sono_selection == "STINGRAY(TORPEDO)":
-                        launch_torp()
-                        sonoArmed = False
-                        sync_arm_button_style()
-                    elif sono_selection == "SSQ-62(DICASS)":
-                        pending_sono_launch_channel = displayed_channel
-                        launch_channel = displayed_channel
-                        launch_active_sonobuoy()
-                        sonoArmed = False
-                        sync_arm_button_style()
-                        sono_timer_start = pygame.time.get_ticks()
-            
-
-
-
+                launch_selected()
             if event.ui_element == arm_button:
                 arm_sonobuoy()
             if event.ui_element == torpedo_designate_button and selected_contact is not None:
@@ -24465,6 +24869,7 @@ while running:
 
     drop_lost_dippers()
     update_multiplayer()
+    crew_stores_left()  # keeps count
     update_host_civilian_traffic()
     update_website_ships()
     update_website_subs()
@@ -24483,66 +24888,15 @@ while running:
 
         # Scale movement by zoom
         map_centre_x = map_pos_x + dx / map_layer.zoom
-        map_centre_y = map_pos_y + dy / map_layer.zoom
-
-        map_group.center((map_centre_x, map_centre_y))
+        map_centre_y = sea_chart.world_y(sea_chart.chart_y(map_pos_y) + dy / map_layer.zoom)
                 
         
 
 
-    if sono_timer.check():
-        sono_reached_surface = True
-
     if timer.check():
         time_elapsed = True
 
-    if sono_reached_surface == True:
-        if active_sonobuoy == True:
-            sono_channel = pending_sono_launch_channel if pending_sono_launch_channel is not None else displayed_channel
-            active_world_pos = latlong_to_pix(player_pos.x,player_pos.y)
-            spawn_splash(active_world_pos)
-            spawn_msfs_splash(player_pos.x, player_pos.y)
-            active_sono = Active_Sonobuoy(active_world_pos,depth, sonoS_surface,len(sono_array),sono_channel,2,3,7,200)
-            print(displayed_channel, sono_channel)
-            active_sono_array.append(active_sono)
-            announce_buoy_depth(active_sono)
-
-            sonoArmed = False
-            sync_arm_button_style()
-            sono_reached_surface = False
-            if str(sono_channel) not in sono_channel_array:
-                sono_channel_array.append(str(sono_channel))
-            sono_channel_array.sort(key=lambda x: int(x) if x.isdigit() else -1)
-            for slot in spectrogram_slot_array:
-                slot.update_ui()
-            advance_displayed_channel_after_launch(sono_channel)
-            pending_sono_launch_channel = None
-        else:
-            sono_channel = pending_sono_launch_channel if pending_sono_launch_channel is not None else displayed_channel
-            sono_world_pos = latlong_to_pix(player_pos.x,player_pos.y)
-            spawn_splash(sono_world_pos)
-            spawn_msfs_splash(player_pos.x, player_pos.y)
-            sono = Sonobuoy(sono_world_pos,depth, sonoD_surface,len(sono_array),sono_channel)
-            spectrogram_ui = SpectrogramUI(sono)
-            spectro_array.append(spectrogram_ui)
-            sono_array.append(sono)
-            announce_buoy_depth(sono)
-
-
-
-            #sono_channel_array.append(str(len(sono_array)))
-            if str(sono_channel) not in sono_channel_array:
-                sono_channel_array.append(str(sono_channel))
-            sono_channel_array.sort(key=lambda x: int(x) if x.isdigit() else -1)
-            sonoArmed = False
-            sync_arm_button_style()
-            for slot in spectrogram_slot_array:
-                slot.update_ui()
-            sono_reached_surface = False
-            advance_displayed_channel_after_launch(sono_channel)
-            pending_sono_launch_channel = None
-
-
+    update_buoy_falls()
 
     for slot in spectrogram_slot_array:
         slot.disable_slot_ui()
@@ -24696,6 +25050,7 @@ while running:
         player_rect = sonoT_surface.get_rect(center=screen_pos)
         map_overlay_surface.blit(sonoT_surface, player_rect)
         draw_xbt_map_icons(map_overlay_surface)
+        draw_falling_buoys_map(map_overlay_surface)
         draw_manual_azigram_bearing_lines_map(map_overlay_surface)
         draw_remote_aircraft_map(map_overlay_surface)
 
@@ -24809,8 +25164,6 @@ while running:
             draw_downlink(map_surf)
         elif display_mode == "DIPPER":
             draw_dipper_page(map_surf)
-        elif display_mode == "IUSS":
-            draw_iuss_page(map_surf)
         elif display_mode == "SEA RADAR":
             draw_sea_radar_page(map_surf)
         elif display_mode == "MAD":
@@ -24841,6 +25194,7 @@ while running:
     # Scaling happens only after the full frame, including nested menu widgets,
     # has been composed.
     manager.draw_ui(internal_surface)
+    draw_buoy_avail_light(internal_surface)
     draw_model_browser_overlay(internal_surface)
     draw_sim_object_picker(internal_surface)
     draw_notifications(internal_surface)
@@ -24870,6 +25224,8 @@ while running:
  
 stop_listen_audio()
 stop_ir_camera()
+stop_buoy_program()
+xplane_sim.close()
 close_multiplayer_socket()
 clear_crash_recovery_snapshot()
 pygame.quit()

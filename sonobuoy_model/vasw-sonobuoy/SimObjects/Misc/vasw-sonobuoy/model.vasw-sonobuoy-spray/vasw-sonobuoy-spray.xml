@@ -1,0 +1,8 @@
+<?xml version="1.0" ?>
+<ModelInfo version="1.1" guid="{7ab5d168-cefa-5ed0-9ee6-335b510da49b}">
+	<LODS>
+		<LOD MinSize="8" ModelFile="vasw-sonobuoy-spray_LOD0.gltf"/>
+		<LOD MinSize="2" ModelFile="vasw-sonobuoy-spray_LOD1.gltf"/>
+		<LOD MinSize="0" ModelFile="vasw-sonobuoy-spray_LOD2.gltf"/>
+	</LODS>
+</ModelInfo>

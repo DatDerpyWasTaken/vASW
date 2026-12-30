@@ -24,7 +24,7 @@ def linear_to_srgb(c):
     return np.where(c <= 0.0031308, 12.92 * c, 1.055 * c ** (1 / 2.4) - 0.055)
 
 
-def render(mesh, eye, target, size=(1280, 720), fov=32.0, water=False, background=(0.62, 0.64, 0.66), ss=2, cull=True):
+def render(mesh, eye, target, size=(1280, 720), fov=32.0, water=False, background=(0.62, 0.64, 0.66), ss=2, cull=True, table=geo.MATERIALS):
     w, h = size[0] * ss, size[1] * ss
     eye = np.asarray(eye, float)
     r, u, f = look_at(eye, target)
@@ -52,7 +52,7 @@ def render(mesh, eye, target, size=(1280, 720), fov=32.0, water=False, backgroun
         colour[:] = np.array(background) ** 2.2 * grad[..., None]
 
     for material, (p, n, uv, tris) in mesh.merged().items():
-        base, metal, rough = geo.MATERIALS[material]
+        base, metal, rough = table[material]
         base = np.array(base)
         rel = p - eye
         cz = rel @ f

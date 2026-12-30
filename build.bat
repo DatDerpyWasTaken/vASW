@@ -26,13 +26,14 @@ python -m PyInstaller ^
   --add-data "gaist_models.json;." ^
   --add-data "menu_theme;." ^
   --add-data "assets;assets" ^
-  --add-data "Tiled.tmx;." ^
-  --add-data "Tileset.png;." ^
   --add-data "SimConnect;SimConnect" ^
   --add-data "aircraft_position.json;." ^
   --add-data "docs;docs" ^
   --add-data "usv_model\vasw-usv-drone-boat;MSFS Community\vasw-usv-drone-boat" ^
+  --add-data "sonobuoy_model\vasw-sonobuoy;MSFS Community\vasw-sonobuoy" ^
   --add-data "usv_model\README.txt;MSFS Community" ^
+  --add-data "xplane_plugin\vASW;X-Plane Plugins\vASW" ^
+  --add-data "xplane_plugin\README.txt;X-Plane Plugins" ^
   --hidden-import scipy.signal ^
   --hidden-import matplotlib.backends.backend_agg ^
   vASW.py

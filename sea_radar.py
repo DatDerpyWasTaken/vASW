@@ -10,6 +10,7 @@ Positions are metres east and north of the radar. Sea returns follow the NRL
 model (Gregers-Hansen and Mital, 2012). How much power a ship sends back is scaled
 to published averages for ships of its size. Land heights are made up.
 """
+import functools
 import math
 from collections import OrderedDict
 
@@ -20,13 +21,22 @@ import ship_models
 
 AZIMUTHS = 1200
 RANGES = 640
-BEAM_DEG = 1.6
 FREQUENCY_GHZ = 9.4
 CURVE_M = 2 * 6371000.0 * 4 / 3  # twice the radar's effective Earth radius
 # One square metre stands 15 dB over the noise at 20 NM.
 REFERENCE_M, REFERENCE_SNR = 37040.0, 10 ** 1.5
 SPOT_GAIN = 10 ** 2.5  # staring at one place adds up many more pulses
 SPOT_SIZE = 320
+# What sets the radars apart. docs/sea_radar_and_ir.md says which numbers are published and which are estimates.
+# beam: degrees. gain_db: against REFERENCE_SNR. farthest: NM. resolution: metres in a close look. mode: beside plain search.
+RADARS = {
+    "BLUE KESTREL": {"beam": 1.5, "gain_db": 2.0, "farthest": 100, "resolution": 3.0, "mode": None},
+    "CROWSNEST": {"beam": 2.0, "gain_db": 8.2, "farthest": 200, "resolution": 5.0, "mode": "MTI"},
+    "SEARCHWATER": {"beam": 2.0, "gain_db": 3.0, "farthest": 200, "resolution": 8.0, "mode": None},
+    "AN/APY-10": {"beam": 1.8, "gain_db": 6.0, "farthest": 200, "resolution": 1.0, "mode": "PERISCOPE"},
+}
+PLAIN = {"beam": 1.6, "gain_db": 0.0, "resolution": 1.0}
+PERISCOPE_FARTHEST = 30  # NM
 SEA_HEIGHTS = (0.0, 0.1, 0.5, 1.25, 2.5, 4.0, 6.0, 9.0, 14.0)
 
 
@@ -188,14 +198,14 @@ def noise_field(east, north, size_m, seed=0):
     return (corner(i, j) * (1 - a) + corner(i + 1, j) * a) * (1 - b) + (corner(i, j + 1) * (1 - a) + corner(i + 1, j + 1) * a) * b
 
 
-def _beam():
+@functools.lru_cache(8)
+def _beam(wide):
     off = np.minimum(np.arange(AZIMUTHS), AZIMUTHS - np.arange(AZIMUTHS)) * 360 / AZIMUTHS
-    main = np.exp(-2.776 * 2 * (off / BEAM_DEG) ** 2 / 2)
+    main = np.exp(-2.776 * 2 * (off / wide) ** 2 / 2)
     sides = 10 ** -5.6 / (1 + (off / 6) ** 3) + 10 ** -8.2
     return np.fft.rfft(np.maximum(main, sides))
 
 
-_BEAM = _beam()
 looks = Looks()
 
 
@@ -232,12 +242,13 @@ def turbine_things(rows, wind_from_deg, rng, models):
     return out
 
 
-def scan(things, radar_m, range_m, wind_ms=5.0, wind_from_deg=270.0, when=0.0, land=None, rain=0.0, origin=(0.0, 0.0), rng=None):
+def scan(things, radar_m, range_m, wind_ms=5.0, wind_from_deg=270.0, when=0.0, land=None, rain=0.0, origin=(0.0, 0.0), rng=None, radar=PLAIN, mode=None):
     """One turn of the antenna: power over the noise, (AZIMUTHS, RANGES), north first.
 
     things: dicts of east, north, heading, mesh and maybe flash. land(east, north) says
     which places are land. origin is the radar's place on the Earth in metres, so
-    that land and rain stay put as it moves.
+    that land and rain stay put as it moves. mode "MTI" keeps only what moves towards
+    or away from the radar; "PERISCOPE" uses fine range steps, so less sea in each.
     """
     rng = rng or np.random.default_rng()
     radar_m = max(3.0, radar_m)
@@ -247,7 +258,9 @@ def scan(things, radar_m, range_m, wind_ms=5.0, wind_from_deg=270.0, when=0.0, l
     share = 2 * math.pi / AZIMUTHS
     state = sea_state(wave_height(wind_ms))
     east, north = np.sin(turn)[:, None] * away, np.cos(turn)[:, None] * away
-    gain = REFERENCE_SNR * (REFERENCE_M / np.maximum(away, 150.0)) ** 4
+    strength = 10 ** (radar["gain_db"] / 10)
+    still = 10 ** -8.0 if mode == "MTI" else 1.0
+    gain = REFERENCE_SNR * strength * (REFERENCE_M / np.maximum(away, 150.0)) ** 4
 
     # What the beam meets first along each bearing: sea, land, or something standing up.
     level = elevation(away, 0.0, radar_m)
@@ -279,6 +292,9 @@ def scan(things, radar_m, range_m, wind_ms=5.0, wind_from_deg=270.0, when=0.0, l
         slope = math.tan(math.radians(min(80, depression)))
         reach = np.maximum(r - found[:, 2] * slope, 1.0)  # high things are nearer than the sea under them
         flash = thing.get("flash", 1.0) * rng.exponential(1.0, len(found)) * 0.6 + 0.4
+        if mode == "MTI":
+            closing = abs(thing.get("speed", 0.0) * 0.5144 * math.cos(math.radians(thing["heading"] - bearing)))
+            flash = flash * (0.3 if thing.get("turbine") else still + 1 / (1 + (4.0 / max(closing, 1e-3)) ** 8))  # blades move too
         rows.append(np.column_stack([r, az, found[:, 2], found[:, 3] * flash, reach, found[:, 4] / (r * share)]))
         starts.append(np.full(len(found), max(0.0, r.min() - step)))
     echoes = np.zeros((AZIMUTHS, RANGES))
@@ -314,7 +330,7 @@ def scan(things, radar_m, range_m, wind_ms=5.0, wind_from_deg=270.0, when=0.0, l
     grazing = np.degrees(np.arctan(np.maximum(radar_m / away - away / CURVE_M, 1e-4)))
     seen = (level >= before - 1e-9) & ~ground
     facing = np.degrees(turn)[:, None] - wind_from_deg
-    sea = 10 ** (sea_sigma0_db(grazing, state, facing) / 10)
+    sea = 10 ** (sea_sigma0_db(grazing, state, facing) / 10) * {"MTI": 10 ** -3.0, "PERISCOPE": 10 ** -2.2}.get(mode, 1.0)
     spiky = float(np.interp(np.median(grazing), (0.3, 3, 12), (0.6, 1.5, 6)))
     texture = rng.gamma(spiky, 1 / spiky, (AZIMUTHS, RANGES)).astype(np.float32)
     texture = 0.5 * texture + 0.5 * ndimage.uniform_filter(texture, (3, 2), mode="wrap") * 1.0
@@ -328,12 +344,12 @@ def scan(things, radar_m, range_m, wind_ms=5.0, wind_from_deg=270.0, when=0.0, l
         lit = ground & (top >= before - 1e-9)
         rough = 10 ** (-2.6 + 1.6 * noise_field(x, y, 600, 3) + 0.8 * noise_field(x, y, 150, 4))
         rising = np.clip(np.gradient(hills, axis=1) / step * 12, 0, 6)
-        echoes += np.where(lit, rough * (1 + rising) * patch, 0.0)
+        echoes += np.where(lit, rough * (1 + rising) * patch * still, 0.0)
     power = echoes * gain
     if rain > 0:
         cloud = np.clip(noise_field(east + origin[0] - when * 8, north + origin[1], 9000, 7) * 1.7 - 0.6, 0, 1) ** 2
-        power += rain * 400 * cloud * (18520 / np.maximum(away, 500)) ** 2 * share / math.radians(BEAM_DEG)
-    power = np.maximum(np.fft.irfft(np.fft.rfft(power, axis=0) * _BEAM[:, None], AZIMUTHS, axis=0), 0)
+        power += rain * 400 * strength * (0.03 if mode == "MTI" else 1.0) * cloud * (18520 / np.maximum(away, 500)) ** 2 * share / math.radians(radar["beam"])
+    power = np.maximum(np.fft.irfft(np.fft.rfft(power, axis=0) * _beam(radar["beam"])[:, None], AZIMUTHS, axis=0), 0)
     return np.minimum((power + 1) * rng.gamma(8, 1 / 8, power.shape), 1e30).astype(np.float32)
 
 
@@ -354,7 +370,7 @@ def _brightness(power, gain_db, sea_filter):
 
 # --- a close look at one place ---------------------------------------------
 
-def spot(things, east, north, radar_m, cell=1.0, wind_ms=5.0, wind_from_deg=270.0, when=0.0, rng=None):
+def spot(things, east, north, radar_m, cell=1.0, wind_ms=5.0, wind_from_deg=270.0, when=0.0, rng=None, radar=PLAIN):
     """A fine picture round one place: power over the noise, with up being away from the radar.
 
     None if the place is below the horizon.
@@ -401,11 +417,15 @@ def spot(things, east, north, radar_m, cell=1.0, wind_ms=5.0, wind_from_deg=270.
     sea = 10 ** (float(sea_sigma0_db(grazing, sea_state(wave_height(wind_ms)), math.degrees(bearing) - wind_from_deg)) / 10)
     echo += np.where(blocked, 0.0, sea * np.exp(np.clip(-9 * tilt, -3, 3)) * cell * cell)
     # Bright points spill a little into the cells beside them.
-    blur = ndimage.gaussian_filter(echo, 0.65)
+    coarse = max(1.0, radar["resolution"] / cell)
+    blur = ndimage.gaussian_filter(echo, 0.65 * coarse)
     cross = np.array([1 / (1 + (i * 2.2) ** 2) if i else 0 for i in range(-24, 25)]) * 10 ** -1.8
     blur += ndimage.convolve1d(blur, cross, axis=1) + ndimage.convolve1d(blur, cross, axis=0)
-    power = blur * REFERENCE_SNR * SPOT_GAIN * (REFERENCE_M / distance) ** 4 + 1
-    return np.minimum(power * rng.gamma(3, 1 / 3, power.shape), 1e30).astype(np.float32)[::-1]
+    power = blur * REFERENCE_SNR * 10 ** (radar["gain_db"] / 10) * SPOT_GAIN * (REFERENCE_M / distance) ** 4 + 1
+    speckle = rng.gamma(3, 1 / 3, (int(math.ceil(SPOT_SIZE / coarse)),) * 2)
+    if coarse > 1:
+        speckle = ndimage.zoom(speckle, SPOT_SIZE / speckle.shape[0], order=1)
+    return np.minimum(power * speckle, 1e30).astype(np.float32)[::-1]
 
 
 def spot_brightness(power, gain_db=0.0):

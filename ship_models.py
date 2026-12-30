@@ -12,15 +12,18 @@ import math
 import os
 import re
 import struct
+import sys
 from threading import Lock
 
 import numpy as np
 
 MOST_TRIANGLES = 60000
+MOST_EXHAUSTS = 6
 _TITLE = re.compile(r'^\s*title\s*=\s*"?([^";\r\n]+)', re.I | re.M)
 _SKIP_NAME = re.compile(r"wake|collision|collider|_col\b|shadow|splash|foam|spray|waterline_?mask|water_?mask", re.I)
 _SKIP_MATERIAL = ("ASOBO_material_invisible", "ASOBO_material_environment_occluder", "ASOBO_material_fake_terrain")
 _HOT_NAME = re.compile(r"funnel|exhaust|chimney|smoke|stack\b|uptake", re.I)
+_EXHAUST_POINT = re.compile(r"^(fx_)?[ab]?(smoke|exhaust)(?!.*flare)", re.I)  # where the model's own smoke comes out
 _GLASS_NAME = re.compile(r"glass|window", re.I)
 _TYPES = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2", 5125: "<u4", 5126: "<f4"}
 _PARTS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
@@ -37,6 +40,8 @@ class Mesh:
         self.kinds = np.asarray(kinds, np.uint8)
         self.name = name
         self.built_in = built_in
+        self.exhausts = []  # (right, up, forward, radius) of each place hot gas comes out
+        self.exhausts_from = ""  # "table", "model", "parts" or "guess"
         low, high = self.points.min(axis=0), self.points.max(axis=0)
         self.low, self.high = low, high
         self.beam, self.height, self.length = float(high[0] - low[0]), float(high[1]), float(high[2] - low[2])
@@ -221,6 +226,126 @@ def load_gltf(path, lift=0.0):
     if not offset:
         raise ValueError("no triangles")
     return Mesh(np.concatenate(all_points), np.concatenate(all_triangles), np.concatenate(all_kinds), os.path.basename(path))
+
+
+# --- exhausts --------------------------------------------------------------
+
+_exhaust_table = None
+
+
+def exhaust_table():
+    """Exhausts found by looking at each model that does not mark its own: {model file: [[right, up, forward, radius]]}."""
+    global _exhaust_table
+    if _exhaust_table is None:
+        for folder in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__)), os.getcwd()):
+            try:
+                with open(os.path.join(folder, "assets", "ship_exhausts.json"), encoding="utf-8") as f:
+                    _exhaust_table = json.load(f)
+                    break
+            except (OSError, ValueError):
+                continue
+        else:
+            _exhaust_table = {}
+    return _exhaust_table
+
+
+def exhaust_points(path, lift=0.0):
+    """Where the model's maker put its funnel smoke, from the names of its empty nodes."""
+    document, _ = _load_document(path)
+    nodes = document.get("nodes", [])
+    inside = {child for node in nodes for child in node.get("children", [])}
+    stack, found = [(index, np.eye(4)) for index in range(len(nodes)) if index not in inside], []
+    while stack:
+        index, parent = stack.pop()
+        node = nodes[index]
+        world = parent @ _local(node)
+        stack += [(child, world) for child in node.get("children", [])]
+        if "mesh" not in node and _EXHAUST_POINT.search(node.get("name", "")):
+            found.append((-world[0, 3], world[1, 3] + lift, world[2, 3]))
+    return found
+
+
+def _top_under(mesh, x, z):
+    """Heights where a plumb line at (x, z) goes through the mesh."""
+    p = mesh.points[mesh.triangles].astype(np.float64)
+    a, b, c = p[:, 0], p[:, 1], p[:, 2]
+    turn = (b[:, 0] - a[:, 0]) * (c[:, 2] - a[:, 2]) - (c[:, 0] - a[:, 0]) * (b[:, 2] - a[:, 2])
+    safe = np.where(np.abs(turn) < 1e-9, 1.0, turn)
+    u = ((x - a[:, 0]) * (c[:, 2] - a[:, 2]) - (c[:, 0] - a[:, 0]) * (z - a[:, 2])) / safe
+    v = ((b[:, 0] - a[:, 0]) * (z - a[:, 2]) - (x - a[:, 0]) * (b[:, 2] - a[:, 2])) / safe
+    hit = (np.abs(turn) >= 1e-9) & (u >= 0) & (v >= 0) & (u + v <= 1)
+    return (a[:, 1] + u * (b[:, 1] - a[:, 1]) + v * (c[:, 1] - a[:, 1]))[hit]
+
+
+def _hot_groups(mesh):
+    """The middle of the top of each separate group of triangles named as a funnel or exhaust."""
+    middle = mesh.points[mesh.triangles[mesh.kinds == HOT]].mean(axis=1)
+    groups, near = [], max(1.5, 0.03 * mesh.length)
+    while len(middle):
+        reach = np.zeros(len(middle), bool)
+        reach[np.argmax(middle[:, 1])] = True
+        while True:
+            low, high = middle[reach].min(axis=0) - near, middle[reach].max(axis=0) + near
+            wider = ((middle >= low) & (middle <= high)).all(axis=1)
+            if wider.sum() == reach.sum():
+                break
+            reach = wider
+        part, middle = middle[reach], middle[~reach]
+        top = part[part[:, 1] > part[:, 1].max() - 0.8]
+        groups.append((top[:, 0].mean(), part[:, 1].max(), top[:, 2].mean()))
+    return groups
+
+
+def _guess_exhaust(mesh):
+    """For a model nobody has looked at: the top of the works aft of the middle."""
+    if mesh.length < 15:  # an outboard, or a pipe through the stern
+        return [(0.0, 0.5, float(mesh.low[2]) + 0.04 * mesh.length)]
+    middle = mesh.points[mesh.triangles].mean(axis=1)
+    p = mesh.points[mesh.triangles]
+    area = np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1)
+    where = (middle[:, 2] - mesh.low[2]) / mesh.length
+    pick = (where > 0.12) & (where < 0.5) & (middle[:, 1] > 0)
+    if not pick.any():
+        return [(0.0, mesh.height * 0.5, -0.2 * mesh.length)]
+    order = np.argsort(middle[pick, 1])
+    total = np.cumsum(area[pick][order])
+    top = middle[pick][order][min(np.searchsorted(total, 0.96 * total[-1]), len(order) - 1)]
+    return [(0.0, top[1], top[2])]
+
+
+def find_exhausts(mesh, files=(), lift=0.0):
+    """Fill in mesh.exhausts, from the best that is known about the model."""
+    name = os.path.splitext(os.path.basename(files[0]))[0].lower() if files else ""
+    if name in exhaust_table():
+        mesh.exhausts, mesh.exhausts_from = [tuple(row) for row in exhaust_table()[name]], "table"
+        if not mesh.exhausts:
+            mesh.kinds[mesh.kinds == HOT] = PLAIN  # nuclear, or no engine
+        return
+    size = min(2.0, max(0.2, 0.3 + 0.009 * mesh.length))
+    points = []
+    for path in files:
+        try:
+            points = exhaust_points(path, lift)
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            continue
+        points = [p for p in points if (np.array(p) > mesh.low - 1).all() and (np.array(p) < mesh.high + (1, 8, 1)).all() and p[1] > 0.2]
+        if points:
+            break
+    mesh.exhausts_from = "model"
+    if points:  # the smoke may start a little above the funnel: bring it down to the metal
+        placed = []
+        for x, up, z in points:
+            tops = np.concatenate([_top_under(mesh, x + dx * size, z + dz * size) for dx, dz in ((0, 0), (0.6, 0), (-0.6, 0), (0, 0.6), (0, -0.6))])
+            tops = tops[(tops < up + 1.0) & (tops > up - 8.0)]
+            placed.append((x, float(tops.max()) if len(tops) else up, z))
+        points = placed
+    elif (mesh.kinds == HOT).any():
+        points, mesh.exhausts_from = _hot_groups(mesh), "parts"
+    else:
+        points, mesh.exhausts_from = _guess_exhaust(mesh), "guess"
+    for x, up, z in points:
+        if len(mesh.exhausts) < MOST_EXHAUSTS and all(math.dist((x, up, z), other[:3]) > 0.4 for other in mesh.exhausts):
+            mesh.exhausts.append((float(x), float(up), float(z), size))
 
 
 # --- built-in shapes -------------------------------------------------------
@@ -418,10 +543,14 @@ def built_in(kind):
 # --- the library -----------------------------------------------------------
 
 class Library:
-    """Loads each model once. packages is a function giving the folders to look in."""
+    """Loads each model once. packages is a function giving the folders to look in.
 
-    def __init__(self, packages):
+    xplane(title) gives the (points, triangles) of a ship in X-Plane, or None.
+    """
+
+    def __init__(self, packages, xplane=None):
         self.packages = packages
+        self.xplane = xplane
         self.titles = None
         self.meshes = {}
         self.problems = {}
@@ -434,8 +563,28 @@ class Library:
                 self.meshes[key] = self._load(*key)
             return self.meshes[key]
 
+    def _load_xplane(self, title):
+        try:
+            found = self.xplane(title)
+        except (OSError, ValueError, IndexError) as exc:
+            self.problems[title] = str(exc) or type(exc).__name__
+            return None
+        if found is None:
+            self.problems[title] = "model not found"
+            return None
+        mesh = Mesh(*found, np.zeros(len(found[1]), np.uint8), title)
+        if not 2.0 <= mesh.length <= 600.0 or mesh.height <= 0.2:
+            self.problems[title] = "size not that of a ship"
+            return None
+        find_exhausts(mesh)
+        return mesh
+
     def _load(self, title, kind):
-        if title:
+        if self.xplane and title.startswith("x-plane: "):
+            mesh = self._load_xplane(title)
+            if mesh is not None:
+                return mesh
+        elif title:
             if self.titles is None:
                 self.titles = index_models(self.packages())
             entry = self.titles.get(title)
@@ -450,9 +599,13 @@ class Library:
                 try:
                     mesh = load_gltf(path, entry[2])
                     if 2.0 <= mesh.length <= 600.0 and mesh.height > 0.2:
+                        find_exhausts(mesh, files, entry[2])
                         return mesh
                     problem = "size not that of a ship"
                 except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
                     problem = str(exc) or type(exc).__name__
             self.problems[title] = problem
-        return built_in(kind)
+        mesh = built_in(kind)
+        if kind != "submarine":
+            find_exhausts(mesh)
+        return mesh

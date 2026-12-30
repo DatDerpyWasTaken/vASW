@@ -1,0 +1,8 @@
+<?xml version="1.0" ?>
+<ModelInfo version="1.1" guid="{0427a83d-4e03-516c-a276-8c4700d03754}">
+	<LODS>
+		<LOD MinSize="8" ModelFile="vasw-sonobuoy-canopy_LOD0.gltf"/>
+		<LOD MinSize="2" ModelFile="vasw-sonobuoy-canopy_LOD1.gltf"/>
+		<LOD MinSize="0" ModelFile="vasw-sonobuoy-canopy_LOD2.gltf"/>
+	</LODS>
+</ModelInfo>

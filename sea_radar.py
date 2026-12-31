@@ -368,6 +368,45 @@ def _brightness(power, gain_db, sea_filter):
     return np.clip((level - 3 + gain_db) / 45, 0, 1)
 
 
+def find_echo(shown, bearing_deg, away, radius_px, reach_px=16):
+    """The echo nearest to a place on the round picture: (bearing in degrees, part of the radius). None if there is none.
+
+    `shown` is the picture as bearings by ranges, 0 to 255. Land and rain fill the
+    neighbourhood instead of standing out of it, so they are left alone.
+    """
+    place = away * radius_px
+    wide = 2 * reach_px  # look further than we choose from, to see the whole of an echo
+    turn = math.degrees(math.asin(min(1.0, wide / max(place, wide))))
+    turn = 180.0 if place <= wide else turn
+    rows = min(AZIMUTHS // 2, int(math.ceil(turn / 360 * AZIMUTHS)))
+    middle = int(math.floor(bearing_deg % 360 / 360 * AZIMUTHS))
+    steps = np.arange(-rows, rows + (rows < AZIMUTHS // 2))
+    first = max(0, int((place - wide) / radius_px * RANGES))
+    last = min(RANGES, int((place + wide) / radius_px * RANGES) + 1)
+    if last <= first:
+        return None
+    value = shown[(middle + steps) % AZIMUTHS, first:last].astype(float)
+    angle = np.radians((middle + steps + 0.5) * 360 / AZIMUTHS - bearing_deg)[:, None]
+    out = ((np.arange(first, last) + 0.5) / RANGES * radius_px)[None, :]
+    distance = np.hypot(out * np.sin(angle), out * np.cos(angle) - place)
+    near = distance <= reach_px
+    around = value[distance <= wide]
+    usual = float(np.median(around)) if around.size else 0.0
+    peak = float(value[near].max()) if near.any() else 0.0
+    if peak < 60 or peak - usual < 50:
+        return None
+    strong = value > usual + 0.4 * (peak - usual)
+    if strong[distance <= wide].mean() > 0.35:
+        return None
+    names, _ = ndimage.label(strong, np.ones((3, 3)))
+    score = np.where(near & strong, value * (1 - 0.8 * distance / reach_px), -1.0)
+    chosen = names == names[np.unravel_index(int(score.argmax()), score.shape)]
+    weight = np.where(chosen, value - usual, 0.0)
+    row = float((weight.sum(axis=1) * steps).sum() / weight.sum())
+    column = float((weight.sum(axis=0) * np.arange(first, last)).sum() / weight.sum())
+    return (middle + row + 0.5) * 360 / AZIMUTHS % 360, (column + 0.5) / RANGES
+
+
 # --- a close look at one place ---------------------------------------------
 
 def spot(things, east, north, radar_m, cell=1.0, wind_ms=5.0, wind_from_deg=270.0, when=0.0, rng=None, radar=PLAIN):

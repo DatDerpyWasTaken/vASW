@@ -2,7 +2,7 @@
 
 A submarine is a lot of steel, and it bends the earth's magnetic field a little. The MAD feels that as you fly over. The page looks like a Nimrod's set, the AN/ASQ-10A in the tail boom: a grey panel and a pen on moving paper.
 
-Press **MAD** on the MAP or RADAR page. It keeps working in the background on every page. Every aircraft in the list has one; ships and submarines don't.
+Press **MAD** on the MAP or RADAR page. It keeps working in the background on every page. The P3, SH60, NH90, SK HAS5 and SK HAS6 have one; other aircraft, ships and submarines don't. It starts switched off: press **POWER**.
 
 ## Using It
 
@@ -19,7 +19,7 @@ A mark says that something is there, not what it is. Ships make marks too. A mar
 | --- | --- |
 | FULL SCALE | Gamma from the middle of the paper to its edge: 1, 2, 5, 10, 25 or 100. Click left or right of the knob. |
 | CHART SPEED | SLOW shows more than two minutes, FAST about one. |
-| POWER | Off stops the paper. |
+| POWER | Switches the MAD on. It is off when vASW starts, and off stops the paper. |
 | AUTO MARK | Marks contacts by itself. |
 | TONE | The 1 kHz tone. |
 | MARK | Marks where you are now. |

@@ -8,6 +8,7 @@ PRECEDENCE = {"FLASH": "Z", "IMMEDIATE": "O", "PRIORITY": "P", "ROUTINE": "R"}
 MAX_ORDERS = 8
 MAX_SPEED = 30.0
 MAX_DEPTH = 600.0
+FOOT_M = 0.3048
 MAX_REPORT_MINUTES = 1440
 LATLON = re.compile(r"(\d{2})(\d{2})([NS])\s*(\d{3})(\d{2})([EW])")
 
@@ -87,8 +88,19 @@ PRESETS = {
 MENU = list(ORDER_TYPES) + list(PRESETS)
 
 
-def order_lines(choice, value=""):
-    """The message lines for one menu choice. Raises ValueError with a reason."""
+def value_hint(choice, feet=False):
+    if choice in PRESETS:
+        return "Several orders at once"
+    return f"Feet, 0 to {int(MAX_DEPTH / FOOT_M)}" if feet and choice == "DEPTH" else ORDER_TYPES[choice][0]
+
+
+def order_lines(choice, value="", feet=False):
+    """The message lines for one menu choice. Raises ValueError with a reason.
+
+    feet: the depth was typed in feet. The message itself is always in metres.
+    """
+    if feet and choice == "DEPTH":
+        value = _number(value, 0, int(MAX_DEPTH / FOOT_M), "Depth") * FOOT_M
     if choice in PRESETS:
         steps = [step if isinstance(step, tuple) else (step, "") for step in PRESETS[choice]]
     else:

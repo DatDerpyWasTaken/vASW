@@ -3,6 +3,8 @@ import math
 import re
 
 MAX_POINTS = 100
+MAX_RADIUS_NM = 600.0
+EARTH_NM = 3440.065
 HELP = "Use 54.2, -5.1 or 54.2N 5.1W or 5412N 00506W."
 
 
@@ -152,16 +154,111 @@ def area_nm2(corners):
     return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(flat, flat[1:] + flat[:1]))) / 2
 
 
+def circle(lat, lon, radius_nm, count=36):
+    """The corners of a circle: every one is radius_nm from the middle, starting north of it."""
+    lat, lon, radius_nm = float(lat), float(lon), float(radius_nm)
+    if not 0 < radius_nm <= MAX_RADIUS_NM:
+        raise BadCoordinates(f"The radius must be from 0 to {MAX_RADIUS_NM:.0f} NM.")
+    turn = radius_nm / EARTH_NM
+    if not abs(lat) + math.degrees(turn) < 89 or not abs(lon) <= 180:
+        raise BadCoordinates("The circle is not on the map.")
+    middle, corners = math.radians(lat), []
+    for index in range(count):
+        bearing = 2 * math.pi * index / count
+        up = math.asin(math.sin(middle) * math.cos(turn) + math.cos(middle) * math.sin(turn) * math.cos(bearing))
+        across = math.atan2(math.sin(bearing) * math.sin(turn) * math.cos(middle), math.cos(turn) - math.sin(middle) * math.sin(up))
+        corners.append((math.degrees(up), lon + math.degrees(across)))
+    if any(abs(east) > 180 for _, east in corners):
+        raise BadCoordinates("The circle can't cross the 180 degree line.")
+    return corners
+
+
+def write_position(lat, lon):
+    """5412.50N 00506.20W"""
+    text = []
+    for value, width, letters in ((lat, 2, "NS"), (lon, 3, "EW")):
+        degrees, minutes = divmod(round(abs(value) * 6000), 6000)
+        text.append(f"{degrees:0{width}d}{minutes / 100:05.2f}{letters[value < 0]}")
+    return " ".join(text)
+
+
+def write_mark(area):
+    """An area as text that read_marks() understands."""
+    stamp = area["time"] if re.fullmatch(r"\d{4}Z", area["time"]) else ""
+    lines = [f"{area['label']} {stamp}".strip()]
+    if "circle" in area:
+        lat, lon, radius = area["circle"]
+        lines += [f"CENTRE {write_position(lat, lon)}", f"RADIUS {radius:.2f}".rstrip("0").rstrip(".") + " NM"]
+    else:
+        lines += [write_position(*point) for point in area["points"]]
+    return "\n".join(lines)
+
+
+HEADING = re.compile(r"(?mi)^[ \t>*]*((?:POSSUB|IUSS)[ \t]+\d{1,4})[ \t:]*(\d{4}Z)?[ \t*]*$")
+
+
+def read_marks(text):
+    """Every area in the text. Plain coordinates are one area with no label."""
+    text = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    found = list(HEADING.finditer(text))
+    parts = [
+        (" ".join(match.group(1).upper().split()), (match.group(2) or "").upper(), text[match.end():after.start() if after else None])
+        for match, after in zip(found, found[1:] + [None])
+    ] or [("", "", text)]
+    marks = []
+    for label, stamp, body in parts:
+        mark = {"label": label, "time": stamp}
+        radius = re.search(r"(?i)\bRADIUS\s*:?\s*(\d+(?:\.\d+)?)\s*NM\b", body)
+        if radius:
+            points = parse(body[:radius.start()] + body[radius.end():])
+            if len(points) != 1:
+                raise BadCoordinates(f"A circle needs one position; this has {len(points)}.")
+            mark["circle"] = (*points[0], float(radius.group(1)))
+            mark["points"] = circle(*mark["circle"])
+        else:
+            mark["points"], _ = polygon(parse(body))
+        marks.append(mark)
+    return marks
+
+
+def inside(points, lat, lon):
+    """Is the position in the area?"""
+    found = False
+    for (lat1, lon1), (lat2, lon2) in zip(points[-1:] + points[:-1], points):
+        if (lat1 > lat) != (lat2 > lat) and lon < lon1 + (lat - lat1) / (lat2 - lat1) * (lon2 - lon1):
+            found = not found
+    return found
+
+
+def edge_distance_nm(points, lat, lon):
+    """How far the position is from the nearest side."""
+    squeeze = 60 * math.cos(math.radians(lat))
+    flat = [((east - lon) * squeeze, (north - lat) * 60) for north, east in points]
+    nearest = math.inf
+    for (x1, y1), (x2, y2) in zip(flat[-1:] + flat[:-1], flat):
+        dx, dy = x2 - x1, y2 - y1
+        length = dx * dx + dy * dy
+        part = max(0.0, min(1.0, -(x1 * dx + y1 * dy) / length)) if length else 0.0
+        nearest = min(nearest, math.hypot(x1 + part * dx, y1 + part * dy))
+    return nearest
+
+
 def load(items):
     """Saved or received areas, leaving out any that make no sense."""
     areas = []
     for item in items if isinstance(items, list) else []:
         try:
+            names = {"label": str(item.get("label") or "POSSUB")[:20], "time": str(item.get("time") or "")[:8]}
+            if item.get("circle"):
+                lat, lon, radius = item["circle"]
+                middle = (float(lat), float(lon), float(radius))
+                areas.append({**names, "points": circle(*middle), "circle": middle})
+                continue
             corners = [(float(point[0]), float(point[1])) for point in item["points"][:MAX_POINTS + 1]]
             if not all(abs(lat) <= 90 and abs(lon) <= 180 for lat, lon in corners):
                 continue
             corners, _ = polygon(corners)
-            areas.append({"label": str(item.get("label") or "POSSUB")[:20], "time": str(item.get("time") or "")[:8], "points": corners})
+            areas.append({**names, "points": corners})
         except (AttributeError, KeyError, TypeError, ValueError, IndexError):
             continue
     return areas[:50]

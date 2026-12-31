@@ -10,13 +10,15 @@ Press **SEA RADAR** on the MAP or RADAR page.
 - **Shadows** fall behind ships, turbines and hills. Low down, a big ship hides a small one behind it.
 - **Clutter** comes from waves, rain, land and wind farms. **SEA FILTER** takes most of the sea away.
 - **Submarines** show if surfaced. At periscope depth only the masts show, which are easy to miss in a rough sea.
-- **Click an echo** for a close look, with the ship's own shadow.
+- **Click an echo** for a close look, with the ship's own shadow. The click goes to the nearest echo, up to 16 pixels away. The square on the radar is the sea the close look covers, at its true size.
 - **Sea state** is read from the simulator: its wind (MSFS) or its waves (X-Plane).
 - **RANGE -** and **RANGE +** step from 0.5 NM out to the farthest the chosen radar goes. The horizon still limits what it sees.
 
 ### Radars
 
 The radar is the one your aircraft carries. Change **AIRCRAFT** in the menu or in **SETTINGS**: EH10 has Blue Kestrel, EH10ASAC has Crowsnest, the Sea Kings have Searchwater and the rest have AN/APY-10.
+
+The Sea Kings can't see 20 degrees each side of the nose. Turn to look there. A close look at something in that part says **MASKED**.
 
 | | Blue Kestrel | Crowsnest | Searchwater | AN/APY-10 |
 | --- | --- | --- | --- | --- |

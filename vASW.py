@@ -252,6 +252,77 @@ ownship_current_speed = 0.0
 ownship_commanded_depth = 0.0
 ownship_current_depth = 0.0
 ownship_depth_limit = None
+
+# Depths are kept in metres (sonobuoys in feet) and shown and typed in the unit the player picks.
+FOOT_M = 0.3048
+depth_unit = "m"
+
+
+def depth_shown(metres):
+    """A depth in metres as a number in the player's unit."""
+    return float(metres or 0) / (FOOT_M if depth_unit == "ft" else 1.0)
+
+
+def depth_text(metres):
+    return f"{depth_shown(metres):.0f} {depth_unit}"
+
+
+def depth_typed(text, current=None):
+    """The depth in a box, in metres. A box that still shows the current depth keeps it exactly."""
+    if current is not None and str(text).strip() == f"{depth_shown(current):.0f}":
+        return float(current)
+    return float(text) * (FOOT_M if depth_unit == "ft" else 1.0)
+
+
+def set_depth_unit(unit, save=True):
+    """Metres or feet, everywhere. The depths themselves stay as they are."""
+    global depth_unit
+    rows = []
+    for row in contact_define_row_array:
+        try:
+            rows.append((row, depth_typed(row.sub_depth_textbox.get_text(), row.depth_entered)))
+        except ValueError:  # blank
+            pass
+    values = []
+    for box, chosen in ((order_value_entry, dropdown_value(order_type_dropdown.selected_option) == "DEPTH"),
+                        (vlf_value_entry, dropdown_value(vlf_word_dropdown.selected_option)[:3] in ("DEC", "ASC"))):
+        try:
+            if chosen:
+                values.append((box, depth_typed(box.get_text())))
+        except ValueError:
+            pass
+    depth_unit = "ft" if unit == "ft" else "m"
+    for row in contact_define_row_array:
+        row.mark_field(row.sub_depth_textbox, row.sub_depth_textbox in getattr(row, "invalid_fields", []))
+    for row, metres in rows:
+        row.depth_entered = metres
+        row.sub_depth_textbox.set_text(f"{depth_shown(metres):.0f}")
+    for box, metres in values:
+        box.set_text(f"{depth_shown(metres):.0f}")
+    depth_label.set_text(f"Depth {depth_unit}")
+    show_buoy_depth()
+    depth_entry.set_tooltip(f"Hydrophone depth, {depth_shown(BUOY_MIN_DEPTH_FT * FOOT_M):.0f}-{depth_text(BUOY_MAX_DEPTH_FT * FOOT_M)}")
+    nav_depth_label.set_text(f"DEPTH {depth_unit.upper()}")
+    nav_depth_entry.set_text(f"{depth_shown(ownship_commanded_depth):.0f}")
+    settings_depth_button.set_text("FEET" if depth_unit == "ft" else "METRES")
+    menu_depth_button.set_text("DEPTH: FEET" if depth_unit == "ft" else "DEPTH: METRES")
+    if save:
+        save_choice("depth_unit", depth_unit)
+
+
+def save_choice(name, value):
+    """Remember a setting in config.json, leaving the rest of the file as it is."""
+    config[name] = value
+    path = os.path.join(base_path, "config.json")
+    try:
+        with open(path, "r") as f:
+            saved_config = json.load(f)
+        saved_config[name] = value
+        text = json.dumps(saved_config, indent=4)
+        with open(path, "w") as f:
+            f.write(text)
+    except (OSError, ValueError, TypeError) as exc:
+        notify(f"Setting not saved: {exc}", "error")
 ownship_route_waypoints = []
 ownship_route_index = 0
 ownship_route_active = False
@@ -2430,6 +2501,8 @@ def point_over_visible_ui(screen_pos):
         return True
     if "map_options_hit" in globals() and map_options_hit(ui_pos):
         return True
+    if "map_menu_hits" in globals() and any(rect.collidepoint(ui_pos) for rect, _ in map_menu_hits):
+        return True
     for element, _ in list(ui_elements):
         try:
             if hasattr(element, "alive") and not element.alive():
@@ -3170,7 +3243,7 @@ class ContactDefineRow:
         )
 
         # Depth
-        self.sub_depth_label, y_pos = add_section("Depth (m)", XM)
+        self.sub_depth_label, y_pos = add_section(f"Depth ({depth_unit})", XM)
         self.sub_depth_textbox = pygame_gui.elements.UITextEntryLine(
             relative_rect=pygame.Rect((field_x, y_pos), (WIDTH, INPUT_H)),
             manager=manager,
@@ -3460,10 +3533,10 @@ class ContactDefineRow:
 
         # DEPTH
         try:
-            value = float(self.sub_depth_textbox.get_text())
+            value = depth_typed(self.sub_depth_textbox.get_text(), self.depth_entered)
             if 0 <= value <= 10000:
                 self.depth_entered = value
-                self.sub_depth_textbox.set_text(f"{int(value)}")
+                self.sub_depth_textbox.set_text(f"{depth_shown(value):.0f}")
             else:
                 self.sub_depth_textbox.set_text("")
         except:
@@ -3491,7 +3564,7 @@ class ContactDefineRow:
             ("Range", self.sub_range_textbox, "range_entered", 0.0, 250.0, False),
             ("Speed", self.sub_speed_textbox, "speed_entered", 0.0, 50.0, False),
             ("Bearing", self.sub_bearing_textbox, "bearing_entered", 0.0, 360.0, False),
-            ("Depth", self.sub_depth_textbox, "depth_entered", 0.0, 10000.0, False),
+            ("Depth", self.sub_depth_textbox, "depth_entered", 0.0, math.floor(depth_shown(10000.0)), False),
         ]
 
     def check_fields(self):
@@ -3538,7 +3611,7 @@ class ContactDefineRow:
             self.sub_range_textbox: (self.sub_range_label, "Range (NM)"),
             self.sub_speed_textbox: (self.sub_speed_label, "Speed (knots)"),
             self.sub_bearing_textbox: (self.sub_bearing_label, "Bearing (°)"),
-            self.sub_depth_textbox: (self.sub_depth_label, "Depth (m)"),
+            self.sub_depth_textbox: (self.sub_depth_label, f"Depth ({depth_unit})"),
         }
         return labels.get(box, (None, ""))
 
@@ -3606,6 +3679,13 @@ menu_injector_button = pygame_gui.elements.UIButton(
     object_id=MENU_BUTTON_ID,
 )
 menu_field_labels.append(menu_injector_button)  # shown and hidden with the menu
+menu_depth_button = pygame_gui.elements.UIButton(
+    relative_rect=pygame.Rect((menu_injector_button.relative_rect.x - 16 - 200, 14), (200, 44)),
+    text="DEPTH: METRES",
+    manager=manager,
+    object_id=MENU_BUTTON_ID,
+)
+menu_field_labels.append(menu_depth_button)
 
 # Scenario panel
 save_button =pygame_gui.elements.UIButton(
@@ -3764,6 +3844,7 @@ MENU_PLACEMENTS = [
     (start_button, lambda: pygame.Rect((canvas_width - MENU_MARGIN - 200, 14), (200, 44))),
     (simulator_button, lambda: pygame.Rect((canvas_width - MENU_MARGIN - 416, 14), (200, 44))),
     (menu_injector_button, lambda: pygame.Rect((canvas_width - MENU_MARGIN - 632, 14), (200, 44))),
+    (menu_depth_button, lambda: pygame.Rect((canvas_width - MENU_MARGIN - 848, 14), (200, 44))),
     (save_button, lambda: menu_slot(MENU_SCENARIO_RECT, 0, 0, height=40)),
     (load_button, lambda: menu_slot(MENU_SCENARIO_RECT, 1, 0, height=40)),
     (crash_recovery_button, lambda: menu_slot(MENU_SCENARIO_RECT, 0, 1, span=2, height=40)),
@@ -3940,186 +4021,127 @@ settings_button = pygame_gui.elements.UIButton(
     manager=manager,
     tool_tip_text="Settings"
 )
-settings_panel = pygame_gui.elements.UIPanel(
-    relative_rect=scale_rect(pygame.Rect((1510, 48), (400, 468)), screen),
-    manager=manager
-)
-settings_title = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1524, 56), (260, 24)), screen),
-    text="SETTINGS",
-    manager=manager
-)
-settings_close_button = pygame_gui.elements.UIButton(
-    relative_rect=scale_rect(pygame.Rect((1846, 56), (50, 24)), screen),
-    text="CLOSE",
-    manager=manager
-)
-settings_resolution_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1524, 92), (110, 24)), screen),
-    text="RESOLUTION",
-    manager=manager
-)
-settings_resolution_dropdown = pygame_gui.elements.UIDropDownMenu(
-    options_list=SETTINGS_RESOLUTION_OPTIONS,
-    starting_option="1920x1080",
-    relative_rect=scale_rect(pygame.Rect((1640, 90), (236, 28)), screen),
-    manager=manager
-)
-settings_sound_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1524, 130), (110, 24)), screen),
-    text="SOUND",
-    manager=manager
-)
-settings_sound_dropdown = pygame_gui.elements.UIDropDownMenu(
-    options_list=SETTINGS_SOUND_OPTIONS,
-    starting_option="100%",
-    relative_rect=scale_rect(pygame.Rect((1640, 128), (120, 28)), screen),
-    manager=manager
-)
-settings_simulator_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1524, 168), (110, 24)), screen),
-    text="SIMULATOR",
-    manager=manager
-)
-settings_simulator_dropdown = pygame_gui.elements.UIDropDownMenu(
-    options_list=["X-Plane", "MSFS"],
-    starting_option="X-Plane" if xplane == 1 else "MSFS",
-    relative_rect=scale_rect(pygame.Rect((1640, 166), (120, 28)), screen),
-    manager=manager
-)
-settings_callsign_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1524, 206), (110, 24)), screen),
-    text="CALLSIGN",
-    manager=manager
-)
-settings_callsign_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=scale_rect(pygame.Rect((1640, 204), (120, 28)), screen),
-    manager=manager
-)
+# SETTINGS and the search pattern panel are columns at the right of the map: a heading
+# and a line for each group, names on the left, controls in one column on the right.
+SIDE_PANEL_W = 420
+SIDE_LABEL_X = 16
+SIDE_FIELD_X = 150
+SIDE_FIELD_W = SIDE_PANEL_W - SIDE_FIELD_X - 16
+SIDE_ROW = 34
+SIDE_LABEL_ID = pygame_gui.core.ObjectID(class_id="@side_label")
+SIDE_HEAD_ID = pygame_gui.core.ObjectID(class_id="@side_head")
+SIDE_TITLE_ID = pygame_gui.core.ObjectID(class_id="@side_title")
+
+
+class SidePanelBuilder:
+    """Places controls down a side panel. Positions are from (left, top): the panel's corner, or 0, 0 inside a container."""
+
+    def __init__(self, left, top, container=None):
+        self.left, self.top, self.container, self.y, self.elements = left, top, container, 46, []
+
+    def add(self, kind, x, width, height=28, dy=0, **more):
+        element = kind(relative_rect=pygame.Rect((self.left + x, self.top + self.y + dy), (width, height)), manager=manager, container=self.container, **more)
+        self.elements.append(element)
+        return element
+
+    def head(self, text):
+        self.y += 8
+        self.add(pygame_gui.elements.UILabel, SIDE_LABEL_X, SIDE_PANEL_W - 32, 20, text=text, object_id=SIDE_HEAD_ID)
+        line = pygame.Surface((SIDE_PANEL_W - 32, 1))
+        line.fill(TAC_LINE)
+        self.add(pygame_gui.elements.UIImage, SIDE_LABEL_X, SIDE_PANEL_W - 32, 1, 21, image_surface=line)
+        self.y += 30
+
+    def label(self, text, x=SIDE_LABEL_X, width=SIDE_FIELD_X - SIDE_LABEL_X - 6):
+        return self.add(pygame_gui.elements.UILabel, x, width, text=text, object_id=SIDE_LABEL_ID)
+
+    def button(self, text, x=SIDE_FIELD_X, width=SIDE_FIELD_W):
+        return self.add(pygame_gui.elements.UIButton, x, width, text=text)
+
+    def entry(self, x=SIDE_FIELD_X, width=SIDE_FIELD_W):
+        return self.add(pygame_gui.elements.UITextEntryLine, x, width)
+
+    def dropdown(self, options, start, x=SIDE_FIELD_X, width=SIDE_FIELD_W):
+        return force_dropdown_down(self.add(pygame_gui.elements.UIDropDownMenu, x, width, options_list=options, starting_option=start), 300)
+
+    def title(self, text, close_width=64):
+        """The title and CLOSE, above the first group."""
+        title = self.add(pygame_gui.elements.UILabel, SIDE_LABEL_X, 230, 28, -36, text=text, object_id=SIDE_TITLE_ID)
+        return title, self.add(pygame_gui.elements.UIButton, SIDE_PANEL_W - 16 - close_width, close_width, 26, -35, text="CLOSE")
+
+    def row(self):
+        self.y += SIDE_ROW
+
+
+settings_panel = pygame_gui.elements.UIPanel(relative_rect=pygame.Rect((1490, 44), (SIDE_PANEL_W, 100)), manager=manager)
+_side = SidePanelBuilder(1490, 44)
+settings_title, settings_close_button = _side.title("SETTINGS")
+settings_version_label = _side.add(pygame_gui.elements.UILabel, 250, 80, 28, -36, text=f"v{APP_VERSION}", object_id=SIDE_LABEL_ID)
+
+_side.head("DISPLAY AND SOUND")
+_side.label("RESOLUTION")
+settings_resolution_dropdown = _side.dropdown(SETTINGS_RESOLUTION_OPTIONS, "1920x1080")
+_side.row()
+_side.label("WINDOW")
+settings_window_mode_dropdown = _side.dropdown(SETTINGS_WINDOW_MODE_OPTIONS, settings_window_mode)
+_side.row()
+_side.label("SOUND")
+settings_sound_dropdown = _side.dropdown(SETTINGS_SOUND_OPTIONS, "100%")
+_side.row()
+_side.label("DEPTH UNIT")
+settings_depth_button = _side.button("METRES")
+_side.row()
+
+_side.head("AIRCRAFT")
+_side.label("CALLSIGN")
+settings_callsign_entry = _side.entry()
 settings_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
-settings_aircraft_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1524, 244), (110, 24)), screen),
-    text="AIRCRAFT",
-    manager=manager
-)
-settings_aircraft_dropdown = pygame_gui.elements.UIDropDownMenu(
-    options_list=MULTIPLAYER_AIRCRAFT_TYPES,
-    starting_option=MULTIPLAYER_AIRCRAFT_TYPE,
-    relative_rect=scale_rect(pygame.Rect((1640, 242), (120, 28)), screen),
-    manager=manager
-)
-settings_crew_button = pygame_gui.elements.UIButton(
-    relative_rect=scale_rect(pygame.Rect((1770, 166), (126, 28)), screen),
-    text="MULTI-CREW OFF",
-    manager=manager
-)
-settings_version_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1770, 204), (126, 28)), screen),
-    text=f"v{APP_VERSION}",
-    manager=manager
-)
-settings_status_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1770, 242), (126, 28)), screen),
-    text=f"{MULTIPLAYER_CALLSIGN} {MULTIPLAYER_AIRCRAFT_TYPE}",
-    manager=manager
-)
-settings_update_button = pygame_gui.elements.UIButton(
-    relative_rect=scale_rect(pygame.Rect((1524, 320), (116, 28)), screen),
-    text="UPDATE",
-    manager=manager,
-)
-settings_update_status_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1650, 320), (246, 28)), screen),
-    text="GitHub releases",
-    manager=manager
-)
-settings_window_mode_label = pygame_gui.elements.UILabel(
-    relative_rect=scale_rect(pygame.Rect((1524, 282), (110, 24)), screen),
-    text="DISPLAY",
-    manager=manager
-)
-settings_window_mode_dropdown = pygame_gui.elements.UIDropDownMenu(
-    options_list=SETTINGS_WINDOW_MODE_OPTIONS,
-    starting_option=settings_window_mode,
-    relative_rect=scale_rect(pygame.Rect((1640, 280), (236, 28)), screen),
-    manager=manager
-)
-settings_injector_button = pygame_gui.elements.UIButton(
-    relative_rect=scale_rect(pygame.Rect((1524, 360), (372, 30)), screen),
-    text="OPEN SHIP INJECTOR",
-    manager=manager,
-)
-register_ui_element(settings_injector_button, pygame.Rect((1524, 360), (372, 30)))
+_side.row()
+_side.label("TYPE")
+settings_aircraft_dropdown = _side.dropdown(MULTIPLAYER_AIRCRAFT_TYPES, MULTIPLAYER_AIRCRAFT_TYPE)
+_side.row()
+_side.label("SIMULATOR")
+settings_simulator_dropdown = _side.dropdown(["X-Plane", "MSFS"], "X-Plane" if xplane == 1 else "MSFS")
+_side.row()
+_side.label("MULTI-CREW")
+settings_crew_button = _side.button("OFF")
+_side.row()
+
+_side.head("SONOBUOYS")
+_side.label("DROP KEY")
+drop_key_button = _side.button("NONE", width=SIDE_FIELD_W - 80)
+drop_key_clear_button = _side.button("CLEAR", SIDE_PANEL_W - 90, 74)
+_side.row()
+_side.label("AUTO WATERFALL")
+auto_waterfall_button = _side.button("OFF")
+_side.row()
+
 # Website tokens: typed here, hidden, and saved encrypted (see secret_store.py).
+_side.head("WEBSITE TOKENS (OPTIONAL)")
 token_entries = {}
 token_clear_buttons = {}
-_token_widgets = []
-for _token_name, _token_label, _token_y in (("hf", "HF (OPT.)", 436), ("subs", "SUB (OPT.)", 400)):
-    _token_widgets.append(pygame_gui.elements.UILabel(
-        relative_rect=pygame.Rect((1524, _token_y + 2), (110, 24)), text=_token_label, manager=manager
-    ))
-    token_entries[_token_name] = pygame_gui.elements.UITextEntryLine(
-        relative_rect=pygame.Rect((1640, _token_y), (176, 28)), manager=manager
-    )
+for _token_name, _token_label in (("subs", "SUBMARINES"), ("hf", "HF")):
+    _side.label(_token_label)
+    token_entries[_token_name] = _side.entry(width=SIDE_FIELD_W - 80)
     token_entries[_token_name].set_text_hidden(True)
-    token_clear_buttons[_token_name] = pygame_gui.elements.UIButton(
-        relative_rect=pygame.Rect((1822, _token_y), (74, 28)), text="CLEAR", manager=manager
-    )
-    _token_widgets += [token_entries[_token_name], token_clear_buttons[_token_name]]
-token_save_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((1524, 474), (126, 28)), text="SAVE TOKENS", manager=manager
-)
-token_status_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((1654, 474), (246, 28)), text="", manager=manager
-)
-_token_widgets += [token_save_button, token_status_label]
-for _token_widget in _token_widgets:
-    register_ui_element(_token_widget, _token_widget.relative_rect)
-settings_elements = _token_widgets + [
-    settings_injector_button,
-    settings_panel,
-    settings_title,
-    settings_close_button,
-    settings_resolution_label,
-    settings_resolution_dropdown,
-    settings_sound_label,
-    settings_sound_dropdown,
-    settings_simulator_label,
-    settings_simulator_dropdown,
-    settings_callsign_label,
-    settings_callsign_entry,
-    settings_aircraft_label,
-    settings_aircraft_dropdown,
-    settings_crew_button,
-    settings_version_label,
-    settings_status_label,
-    settings_update_button,
-    settings_update_status_label,
-    settings_window_mode_label,
-    settings_window_mode_dropdown
-]
+    token_clear_buttons[_token_name] = _side.button("CLEAR", SIDE_PANEL_W - 90, 74)
+    _side.row()
+token_save_button = _side.button("SAVE TOKENS", SIDE_LABEL_X, 124)
+token_status_label = _side.label("", SIDE_FIELD_X, SIDE_FIELD_W)
+_side.row()
 
+_side.head("PROGRAM")
+settings_update_button = _side.button("UPDATE", SIDE_LABEL_X, 124)
+settings_update_status_label = _side.label("", SIDE_FIELD_X, SIDE_FIELD_W)
+_side.row()
+settings_injector_button = _side.button("OPEN SHIP INJECTOR", SIDE_LABEL_X, SIDE_PANEL_W - 32)
+_side.row()
+settings_panel.set_dimensions((SIDE_PANEL_W, _side.y + 8))
+
+settings_elements = [settings_panel] + _side.elements
 register_ui_element(settings_button, pygame.Rect((1868, 8), (42, 30)))
-register_ui_element(settings_panel, pygame.Rect((1510, 48), (400, 468)))
-register_ui_element(settings_title, pygame.Rect((1524, 56), (260, 24)))
-register_ui_element(settings_close_button, pygame.Rect((1846, 56), (50, 24)))
-register_ui_element(settings_resolution_label, pygame.Rect((1524, 92), (110, 24)))
-register_ui_element(settings_resolution_dropdown, pygame.Rect((1640, 90), (236, 28)))
-register_ui_element(settings_sound_label, pygame.Rect((1524, 130), (110, 24)))
-register_ui_element(settings_sound_dropdown, pygame.Rect((1640, 128), (120, 28)))
-register_ui_element(settings_simulator_label, pygame.Rect((1524, 168), (110, 24)))
-register_ui_element(settings_simulator_dropdown, pygame.Rect((1640, 166), (120, 28)))
-register_ui_element(settings_callsign_label, pygame.Rect((1524, 206), (110, 24)))
-register_ui_element(settings_callsign_entry, pygame.Rect((1640, 204), (120, 28)))
-register_ui_element(settings_aircraft_label, pygame.Rect((1524, 244), (110, 24)))
-register_ui_element(settings_aircraft_dropdown, pygame.Rect((1640, 242), (120, 28)))
-register_ui_element(settings_crew_button, pygame.Rect((1770, 166), (126, 28)))
-register_ui_element(settings_version_label, pygame.Rect((1770, 204), (126, 28)))
-register_ui_element(settings_status_label, pygame.Rect((1770, 242), (126, 28)))
-register_ui_element(settings_window_mode_label, pygame.Rect((1524, 282), (110, 24)))
-register_ui_element(settings_window_mode_dropdown, pygame.Rect((1640, 280), (236, 28)))
-register_ui_element(settings_update_button, pygame.Rect((1524, 320), (116, 28)))
-register_ui_element(settings_update_status_label, pygame.Rect((1650, 320), (246, 28)))
+for _element in settings_elements:
+    register_ui_element(_element, _element.relative_rect.copy())
 
 update_popup_visible = False
 update_popup_release = None
@@ -4455,6 +4477,8 @@ def set_settings_panel_visible(visible):
     if settings_panel_visible and not visible and settings_callsign_entry.get_text() != MULTIPLAYER_CALLSIGN:
         set_own_callsign(settings_callsign_entry.get_text())
     settings_panel_visible = bool(visible)
+    if visible and "search_pattern_panel" in globals() and search_pattern_panel.visible:
+        set_search_pattern_panel_visible(False)  # both use the same place
     for element in settings_elements:
         if settings_panel_visible:
             element.show()
@@ -4494,7 +4518,7 @@ def set_multi_crew(on):
 
 
 def sync_multi_crew_button_style():
-    settings_crew_button.set_text("MULTI-CREW ON" if multi_crew_on else "MULTI-CREW OFF")
+    settings_crew_button.set_text("ON" if multi_crew_on else "OFF")
     apply_state_colour(settings_crew_button, pygame.Color("#99C979" if multi_crew_on else "#b13b3b"))
     settings_crew_button.rebuild()
 
@@ -4505,7 +4529,6 @@ def sync_settings_fields():
     settings_window_mode_dropdown.selected_option = settings_window_mode
     settings_callsign_entry.set_text(MULTIPLAYER_CALLSIGN)
     settings_version_label.set_text(f"v{APP_VERSION}")
-    settings_status_label.set_text(f"{MULTIPLAYER_CALLSIGN} {multiplayer_platform_label()}")
 
 
 def apply_sound_level(option):
@@ -6084,10 +6107,14 @@ BUOY_MAX_DEPTH_FT = 1500
 def read_buoy_depth(text, default):
     """The depth typed in the launch bar, in feet, kept to what a buoy can do."""
     try:
-        value = int(str(text).strip())
+        value = round(depth_typed(text, default * FOOT_M) / FOOT_M)
     except ValueError:
         return default
     return max(BUOY_MIN_DEPTH_FT, min(BUOY_MAX_DEPTH_FT, value))
+
+
+def show_buoy_depth():
+    depth_entry.set_text(f"{depth_shown(depth * FOOT_M):.0f}")
 
 
 def announce_buoy_depth(buoy):
@@ -6095,9 +6122,9 @@ def announce_buoy_depth(buoy):
     wanted_ft = float(buoy.depth or 0)
     actual_ft = buoy_depth_m(buoy) / 0.3048
     if actual_ft < wanted_ft - 1:
-        notify(f"Buoy {buoy.channel}: shallow water, hydrophone at {actual_ft:.0f} ft (set to {wanted_ft:.0f} ft)", "warn")
+        notify(f"Buoy {buoy.channel}: shallow water, hydrophone at {depth_text(actual_ft * FOOT_M)} (set to {depth_text(wanted_ft * FOOT_M)})", "warn")
     else:
-        notify(f"Buoy {buoy.channel}: hydrophone at {actual_ft:.0f} ft", "info")
+        notify(f"Buoy {buoy.channel}: hydrophone at {depth_text(actual_ft * FOOT_M)}", "info")
 
 
 def environmental_acoustic_loss(distance_nmi, freq_hz, source_depth_m=0, receiver_depth_m=0, water_depth_m=None, water=None):
@@ -6253,7 +6280,7 @@ arm_label = pygame_gui.elements.UILabel(
 
 depth_label = pygame_gui.elements.UILabel(
     relative_rect=pygame.Rect((332, 4), (66, 20)),
-    text="Depth ft",
+    text="Depth m",
     manager=manager,
     container=controls_panel
 )
@@ -6606,8 +6633,7 @@ depth_entry = pygame_gui.elements.UITextEntryLine(
 )
 depth_entry.set_allowed_characters("numbers")
 depth_entry.set_text_length_limit(4)
-depth_entry.set_text("90")
-depth_entry.set_tooltip(f"Hydrophone depth in feet, {BUOY_MIN_DEPTH_FT}-{BUOY_MAX_DEPTH_FT}")
+depth_entry.set_text("90")  # set_depth_unit() puts it in the player's unit
 
 sonobuoy_dropdown = force_dropdown_up(pygame_gui.elements.UIDropDownMenu(
     options_list=["SSQ-36B(XBT)","SSQ-53D(DIFAR)","STINGRAY(TORPEDO)","SSQ-62(DICASS)", *DIPPER_SONARS], 
@@ -6728,32 +6754,32 @@ ship_inject_button = pygame_gui.elements.UIButton(
 )
 
 nav_heading_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((972, 47), (90, 24)),
+    relative_rect=pygame.Rect((972, 47), (66, 24)),
     text="CMD HDG",
     manager=manager
 )
 nav_heading_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((1064, 44), (80, 30)),
+    relative_rect=pygame.Rect((1040, 44), (56, 30)),
     manager=manager
 )
 nav_heading_entry.set_text("120")
 nav_speed_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((1152, 47), (90, 24)),
+    relative_rect=pygame.Rect((1104, 47), (66, 24)),
     text="CMD SPD",
     manager=manager
 )
 nav_speed_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((1244, 44), (80, 30)),
+    relative_rect=pygame.Rect((1172, 44), (56, 30)),
     manager=manager
 )
 nav_speed_entry.set_text("0")
 nav_depth_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((1332, 47), (100, 24)),
-    text="CMD DEPTH",
+    relative_rect=pygame.Rect((1236, 47), (72, 24)),
+    text="DEPTH M",
     manager=manager
 )
 nav_depth_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((1434, 44), (80, 30)),
+    relative_rect=pygame.Rect((1310, 44), (60, 30)),
     manager=manager
 )
 nav_depth_entry.set_text("0")
@@ -6844,276 +6870,76 @@ search_pattern_imported = False  # the route came from typed waypoints, not the 
 search_editing = None  # the saved search being changed, or None
 SEARCH_REACHED_NM = 0.5  # this close to a waypoint counts as flying over it
 
-search_pattern_panel = pygame_gui.elements.UIPanel(
-    relative_rect=pygame.Rect((1048, 54), (840, 294)),
-    manager=manager
-)
-search_pattern_title = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((12, 8), (250, 24)),
-    text="Search Pattern",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_close_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((764, 8), (56, 26)),
-    text="CLOSE",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_type_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((12, 44), (82, 22)),
-    text="Pattern",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_type_dropdown = pygame_gui.elements.UIDropDownMenu(
-    options_list=["Parallel Sweep"],
-    starting_option="Parallel Sweep",
-    relative_rect=pygame.Rect((96, 42), (170, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_heading_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((284, 44), (78, 22)),
-    text="Heading",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_heading_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((366, 42), (70, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_heading_entry.set_text("000")
-search_pattern_length_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((454, 44), (78, 22)),
-    text="Leg NM",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_length_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((532, 42), (70, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_length_entry.set_text("12")
-search_pattern_spacing_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((620, 44), (68, 22)),
-    text="Spacing",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_spacing_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((690, 42), (70, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_spacing_entry.set_text("2")
-search_pattern_count_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((12, 82), (82, 22)),
-    text="Tracks",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_count_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((96, 80), (70, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_count_entry.set_text("6")
-search_pattern_anchor_mode_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((500, 82), (92, 22)),
-    text="Point",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_anchor_mode_dropdown = pygame_gui.elements.UIDropDownMenu(
-    options_list=["START", "CENTER"],
-    starting_option=search_pattern_anchor_mode,
-    relative_rect=pygame.Rect((598, 80), (112, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_generate_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((184, 80), (110, 28)),
-    text="GENERATE",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_copy_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((304, 80), (84, 28)),
-    text="COPY",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_import_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((398, 80), (84, 28)),
-    text="IMPORT",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_status_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((716, 82), (104, 22)),
-    text="",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_datum_lat_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((12, 122), (70, 22)),
-    text="Lat",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_datum_lat_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((82, 120), (116, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_datum_lon_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((206, 122), (70, 22)),
-    text="Lon",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_datum_lon_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((276, 120), (116, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_apply_datum_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((402, 120), (74, 28)),
-    text="SET",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_offset_bearing_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((492, 122), (54, 22)),
-    text="BRG",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_offset_bearing_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((548, 120), (58, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_offset_bearing_entry.set_text("000")
-search_pattern_offset_range_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((616, 122), (42, 22)),
-    text="NM",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_offset_range_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((658, 120), (58, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_offset_range_entry.set_text("0.0")
-search_pattern_apply_offset_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((726, 120), (94, 28)),
-    text="OFFSET",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_import_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((12, 166), (92, 22)),
-    text="Import",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_import_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((104, 164), (716, 30)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_output_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((12, 210), (92, 22)),
-    text="Waypoints",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_output_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((104, 208), (716, 30)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_save_reference_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((104, 250), (118, 28)),
-    text="SAVE REF",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_clear_reference_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((232, 250), (118, 28)),
-    text="CLEAR REF",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_buoy_spacing_label = pygame_gui.elements.UILabel(
-    relative_rect=pygame.Rect((370, 252), (78, 22)),
-    text="Buoy NM",
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_buoy_spacing_entry = pygame_gui.elements.UITextEntryLine(
-    relative_rect=pygame.Rect((452, 250), (64, 28)),
-    manager=manager,
-    container=search_pattern_panel
-)
-search_pattern_buoy_spacing_entry.set_text("2.0")
-search_pattern_auto_buoy_button = pygame_gui.elements.UIButton(
-    relative_rect=pygame.Rect((532, 250), (118, 28)),
-    text="AUTO BUOY",
-    manager=manager,
-    container=search_pattern_panel
-)
+search_pattern_panel = pygame_gui.elements.UIPanel(relative_rect=pygame.Rect((1490, 44), (SIDE_PANEL_W, 100)), manager=manager)
+_side = SidePanelBuilder(-1, -1, search_pattern_panel)  # a container starts inside the panel's outline
+search_pattern_title, search_pattern_close_button = _side.title("SEARCH PATTERN")
 
-search_pattern_ui_elements = [
-    search_pattern_panel,
-    search_pattern_title,
-    search_pattern_close_button,
-    search_pattern_type_label,
-    search_pattern_type_dropdown,
-    search_pattern_heading_label,
-    search_pattern_heading_entry,
-    search_pattern_length_label,
-    search_pattern_length_entry,
-    search_pattern_spacing_label,
-    search_pattern_spacing_entry,
-    search_pattern_count_label,
-    search_pattern_count_entry,
-    search_pattern_anchor_mode_label,
-    search_pattern_anchor_mode_dropdown,
-    search_pattern_generate_button,
-    search_pattern_copy_button,
-    search_pattern_import_button,
-    search_pattern_status_label,
-    search_pattern_datum_lat_label,
-    search_pattern_datum_lat_entry,
-    search_pattern_datum_lon_label,
-    search_pattern_datum_lon_entry,
-    search_pattern_apply_datum_button,
-    search_pattern_offset_bearing_label,
-    search_pattern_offset_bearing_entry,
-    search_pattern_offset_range_label,
-    search_pattern_offset_range_entry,
-    search_pattern_apply_offset_button,
-    search_pattern_import_label,
-    search_pattern_import_entry,
-    search_pattern_output_label,
-    search_pattern_output_entry,
-    search_pattern_save_reference_button,
-    search_pattern_clear_reference_button,
-    search_pattern_buoy_spacing_label,
-    search_pattern_buoy_spacing_entry,
-    search_pattern_auto_buoy_button
-]
+
+def _side_pair(left_text, left_value, right_text, right_value):
+    """Two short boxes on one row."""
+    boxes = []
+    for x, text, value in ((SIDE_LABEL_X, left_text, left_value), (216, right_text, right_value)):
+        _side.label(text, x, 92)
+        boxes.append(_side.entry(x + 96, 92))
+        boxes[-1].set_text(value)
+    _side.row()
+    return boxes
+
+
+_side.head("PATTERN")
+_side.label("TYPE")
+search_pattern_type_dropdown = _side.dropdown(["Parallel Sweep"], "Parallel Sweep")
+_side.row()
+_side.label("DATUM AT")
+search_pattern_anchor_mode_dropdown = _side.dropdown(["START", "CENTER"], search_pattern_anchor_mode)
+_side.row()
+search_pattern_heading_entry, search_pattern_count_entry = _side_pair("HEADING", "000", "TRACKS", "6")
+search_pattern_length_entry, search_pattern_spacing_entry = _side_pair("LEG NM", "12", "SPACING NM", "2")
+search_pattern_generate_button = _side.button("GENERATE", SIDE_LABEL_X, SIDE_PANEL_W - 32)
+apply_state_colour(search_pattern_generate_button, "#4d6fa8")
+search_pattern_generate_button.rebuild()
+_side.row()
+
+_side.head("DATUM")
+search_pattern_datum_lat_entry, search_pattern_datum_lon_entry = _side_pair("LATITUDE", "", "LONGITUDE", "")
+search_pattern_apply_datum_button = _side.button("SET", SIDE_LABEL_X, SIDE_PANEL_W - 32)
+_side.row()
+
+_side.head("OFFSET FROM AIRCRAFT")
+search_pattern_offset_bearing_entry, search_pattern_offset_range_entry = _side_pair("BEARING", "000", "RANGE NM", "0.0")
+search_pattern_apply_offset_button = _side.button("SET OFFSET", SIDE_LABEL_X, SIDE_PANEL_W - 32)
+_side.row()
+
+_side.head("WAYPOINTS")
+search_pattern_output_entry = _side.entry(SIDE_LABEL_X, SIDE_PANEL_W - 120)
+search_pattern_copy_button = _side.button("COPY", SIDE_PANEL_W - 96, 80)
+_side.row()
+search_pattern_import_entry = _side.entry(SIDE_LABEL_X, SIDE_PANEL_W - 120)
+search_pattern_import_button = _side.button("IMPORT", SIDE_PANEL_W - 96, 80)
+_side.row()
+
+_side.head("SONOBUOYS")
+_side.label("SPACING NM", width=92)
+search_pattern_buoy_spacing_entry = _side.entry(112, 92)
+search_pattern_buoy_spacing_entry.set_text("2.0")
+search_pattern_auto_buoy_button = _side.button("AUTO BUOY", 216, 188)
+_side.row()
+
+_side.head("SAVED SEARCH")
+search_pattern_save_reference_button = _side.button("SAVE REF", SIDE_LABEL_X, 188)
+search_pattern_clear_reference_button = _side.button("CLEAR REF", 216, 188)
+_side.row()
+search_pattern_status_label = _side.label("", SIDE_LABEL_X, SIDE_PANEL_W - 32)
+_side.row()
+
+search_pattern_ui_elements = [search_pattern_panel] + _side.elements
 
 
 def set_search_pattern_panel_visible(visible):
     if not visible and "stop_search_edit" in globals():
         stop_search_edit()
+    if visible and settings_panel_visible:
+        set_settings_panel_visible(False)
     for element in search_pattern_ui_elements:
         if visible:
             element.show()
@@ -7123,29 +6949,10 @@ def set_search_pattern_panel_visible(visible):
 
 set_search_pattern_panel_visible(False)
 
-register_ui_element(search_pattern_panel, pygame.Rect((1048, 54), (840, 294)))
-register_ui_element(search_pattern_close_button, pygame.Rect((764, 8), (56, 26)))
-register_ui_element(search_pattern_type_dropdown, pygame.Rect((96, 42), (170, 28)))
-register_ui_element(search_pattern_heading_entry, pygame.Rect((366, 42), (70, 28)))
-register_ui_element(search_pattern_length_entry, pygame.Rect((532, 42), (70, 28)))
-register_ui_element(search_pattern_spacing_entry, pygame.Rect((690, 42), (70, 28)))
-register_ui_element(search_pattern_count_entry, pygame.Rect((96, 80), (70, 28)))
-register_ui_element(search_pattern_anchor_mode_dropdown, pygame.Rect((598, 80), (112, 28)))
-register_ui_element(search_pattern_generate_button, pygame.Rect((184, 80), (110, 28)))
-register_ui_element(search_pattern_copy_button, pygame.Rect((304, 80), (84, 28)))
-register_ui_element(search_pattern_import_button, pygame.Rect((398, 80), (84, 28)))
-register_ui_element(search_pattern_datum_lat_entry, pygame.Rect((82, 120), (116, 28)))
-register_ui_element(search_pattern_datum_lon_entry, pygame.Rect((276, 120), (116, 28)))
-register_ui_element(search_pattern_apply_datum_button, pygame.Rect((402, 120), (74, 28)))
-register_ui_element(search_pattern_offset_bearing_entry, pygame.Rect((548, 120), (58, 28)))
-register_ui_element(search_pattern_offset_range_entry, pygame.Rect((658, 120), (58, 28)))
-register_ui_element(search_pattern_apply_offset_button, pygame.Rect((726, 120), (94, 28)))
-register_ui_element(search_pattern_import_entry, pygame.Rect((104, 164), (716, 30)))
-register_ui_element(search_pattern_output_entry, pygame.Rect((104, 208), (716, 30)))
-register_ui_element(search_pattern_save_reference_button, pygame.Rect((104, 250), (118, 28)))
-register_ui_element(search_pattern_clear_reference_button, pygame.Rect((232, 250), (118, 28)))
-register_ui_element(search_pattern_buoy_spacing_entry, pygame.Rect((452, 250), (64, 28)))
-register_ui_element(search_pattern_auto_buoy_button, pygame.Rect((532, 250), (118, 28)))
+search_pattern_panel.set_dimensions((SIDE_PANEL_W, _side.y + 4))
+search_pattern_base_rect = search_pattern_panel.relative_rect.copy()
+for _element in search_pattern_ui_elements:
+    register_ui_element(_element, _element.relative_rect.copy())
 
 
 # === REGISTER PANEL LAST ===
@@ -7769,7 +7576,7 @@ def contact_panel_sections(contact):
         ("Position", f"{contact.contact_lat:.5f}, {contact.contact_long:.5f}"),
         ("Heading", f"{contact.bearing % 360:03.0f} deg"),
         ("Speed", f"{contact.speed:.1f} kt"),
-        ("Depth", f"{contact.depth:.0f} m"),
+        ("Depth", depth_text(contact.depth)),
     ]
     if selected_contact_is_surface_ship():
         motion += [
@@ -7910,7 +7717,7 @@ def draw_contact_menu():
         )
 
         contact_strip = contact_menu_font.render(
-            f"{contact.track_number:<8}{contact.contact_lat:<12.3f}{contact.contact_long:<12.3f}{contact.speed:<8}{contact.depth:<8}",
+            f"{contact.track_number:<8}{contact.contact_lat:<12.3f}{contact.contact_long:<12.3f}{contact.speed:<8}{depth_text(contact.depth):<8}",
             True,
             (255,255,255)
         )
@@ -8001,7 +7808,8 @@ def update_contact_context_panel():
         contact_country_dropdown.hide()
         return
 
-    if not contact_is_radar_visible(selected_contact):
+    note = remembered(selected_contact)
+    if note is None and not contact_is_radar_visible(selected_contact):
         contact_context_panel.hide()
         torpedo_designate_button.hide()
         contact_lines_button.hide()
@@ -8016,7 +7824,10 @@ def update_contact_context_panel():
         return
 
     contact_context_panel.show()
-    torpedo_designate_button.show()
+    if note is None:
+        torpedo_designate_button.show()
+    else:
+        torpedo_designate_button.hide()
     contact_lines_button.show()
     if selected_contact_is_surface_ship():
         show_ship_command_controls()
@@ -8038,6 +7849,11 @@ def update_contact_context_panel():
         subtitle = f"{selected_contact.classification_type} / {selected_contact.classification_class}"
     ship_controls = selected_contact_is_surface_ship()
     sections = contact_panel_sections(selected_contact)
+    if note is not None:  # what it was doing then, not what it does now
+        movement, *rest = note["sections"]
+        place_lat, place_lon, cep = assumed_track(note)
+        assumed = [("Last seen", f"{memory_age_text(note)} ago"), ("Assumed", f"{place_lat:.3f}, {place_lon:.3f}   CEP {cep:.1f} NM")]
+        sections = [sections[0], (movement[0], assumed + movement[1]), *rest]
     shown = (title_text, subtitle, identity_status, sections, ship_controls, sim_object_summary(selected_contact))
     if shown != contact_context_last_text:
         paint_contact_panel(selected_contact, *shown)
@@ -8161,7 +7977,8 @@ def find_contact_at_internal_pos(internal_pos):
     click_radius = int(16 * map_overlay_symbol_scale())
 
     for contact in reversed(contacts):
-        if not contact_is_radar_visible(contact):
+        place = shown_contact_latlon(contact)
+        if place is None:
             continue
         if any(tone.label == "FMCW" for tone in getattr(contact, "tones", [])):
             continue
@@ -8174,12 +7991,12 @@ def find_contact_at_internal_pos(internal_pos):
             pixels_per_nm = radar_radius / radar_range_nm
             rotation_deg = hdg if radar_orientation == "TRACK" else 0
             player_world = pygame.Vector2(latlong_to_pix(player_pos.x, player_pos.y))
-            contact_world = pygame.Vector2(latlong_to_pix(contact.contact_lat, contact.contact_long))
+            contact_world = pygame.Vector2(latlong_to_pix(*place))
             contact_pos = radar_point_from_world(contact_world, player_world, center, pixels_per_nm, rotation_deg)
             if center.distance_to(contact_pos) > radar_radius:
                 continue
         else:
-            contact_pos = pygame.Vector2(map_layer.translate_point(latlong_to_pix(contact.contact_lat, contact.contact_long)))
+            contact_pos = pygame.Vector2(map_layer.translate_point(latlong_to_pix(*place)))
 
         if map_pos.distance_to(contact_pos) <= click_radius:
             return contact
@@ -9775,12 +9592,10 @@ class SpectrogramUI:
                 (255, 210, 80),
                 pygame.Rect(0, self.gram_surface.get_height() - 8, self.gram_surface.get_width(), 8)
             )
-        if water_impact_audible(self.sono.channel):
-            pygame.draw.rect(
-                self.gram_surface,
-                (170, 225, 255),
-                pygame.Rect(0, self.gram_surface.get_height() - 5, self.gram_surface.get_width(), 5)
-            )
+        splash = water_impact_level(self.sono.channel)
+        if splash:  # a little brighter, so the tones still show through
+            row = pygame.Rect(0, self.gram_surface.get_height() - 1, self.gram_surface.get_width(), 1)
+            self.gram_surface.fill([int(WATER_IMPACT_BRIGHTNESS * splash)] * 3, row, pygame.BLEND_RGB_ADD)
         self.render_surface("SPECTROGRAM")
 
         #data_Surface.blit(self.ui_surface,(0,0))
@@ -9838,6 +9653,8 @@ class SpectrogramSlot:
         self.selected = None        # which channel is assigned
         self.display_mode = "SPECTROGRAM"
         self.band_mode = "BROADBAND"
+        self.marker_hz = None  # the line on the waterfall
+        self.marker_drag = None
         self.narrowband_window = None
         self.narrowband_drag_start_freq = None
         self.narrowband_drag_current_freq = None
@@ -10133,6 +9950,53 @@ class SpectrogramSlot:
         return (rel_x / handle_rect.width) * (fs / 2)
 
 
+    def handle_marker_press(self, screen_pos):
+        """Click the waterfall for a line on that frequency, drag to move it, click it again to clear it."""
+        freq = self.screen_pos_to_plot_freq(screen_pos)
+        if freq is None or not is_numeric_channel(self.selected) or self.get_active_sonobuoy_for_slot() is not None:
+            return False
+        if any(isinstance(item, pygame_gui.elements.UIDropDownMenu) and item.current_state is item.menu_states["expanded"]
+               for slot in spectrogram_slot_array for item in vars(slot).values()):
+            return False  # choosing from an open list
+        low, high = self.current_frequency_window() or (0.0, fs / 2)
+        on_mark = self.marker_hz is not None and abs(freq - self.marker_hz) <= (high - low) * 5 / self.plot_rect().width
+        self.marker_drag = "HELD" if on_mark else "MOVED"
+        if not on_mark:
+            self.marker_hz = freq
+        return True
+
+
+    def handle_marker_motion(self, screen_pos):
+        freq = self.screen_pos_to_plot_freq(screen_pos) if self.marker_drag else None
+        if freq is not None:
+            self.marker_hz, self.marker_drag = freq, "MOVED"
+
+
+    def handle_marker_release(self):
+        if self.marker_drag == "HELD":
+            self.marker_hz = None
+        self.marker_drag = None
+
+
+    def draw_marker_line(self, spec_rect):
+        """The line, and how far the pointer is from it: in Hz, and in knots of closing speed."""
+        x = None if self.marker_hz is None else self.freq_to_plot_x(self.marker_hz, spec_rect)
+        if x is None:
+            return
+        colour = (90, 235, 255)
+        pygame.draw.line(data_Surface, colour, (x, spec_rect.top), (x, spec_rect.bottom - 1), 1)
+        text = f"{self.marker_hz:.1f} Hz"
+        pointed = self.screen_pos_to_plot_freq(pygame.mouse.get_pos())
+        if pointed is not None:
+            text += "  " + doppler_text(self.marker_hz, pointed)
+        label = scaled_sys_font(13, bold=True).render(text, True, colour)
+        box = label.get_rect(left=x + 5, bottom=spec_rect.bottom - 4)
+        if box.right > spec_rect.right:
+            box.right = x - 5
+        pygame.draw.rect(data_Surface, (0, 0, 0), box.inflate(4, 2))
+        data_Surface.blit(label, box)
+
+
     def handle_narrowband_drag_start(self, screen_pos):
         freq = self.screen_pos_to_narrowband_handle_freq(screen_pos)
         if freq is None:
@@ -10268,7 +10132,7 @@ class SpectrogramSlot:
         depth_now = xbt_profile.probe_depth()
         falling = not xbt_profile.finished()
         data_Surface.blit(title_font.render(f"XBT {xbt_profile.label}", True, TAC_TEXT), (slot_rect.x + 12, slot_rect.y + 66))
-        state = f"Falling, {depth_now:.0f} m" if falling else "Complete"
+        state = f"Falling, {depth_text(depth_now)}" if falling else "Complete"
         data_Surface.blit(small_font.render(state, True, TAC_DIM), (slot_rect.x + 12, slot_rect.y + 92))
 
 
@@ -10379,17 +10243,18 @@ class SpectrogramSlot:
         title_font = scaled_sys_font(14, bold=True)
 
         pygame.draw.rect(data_Surface, panel_colour, slot_rect, 1)
-        header = title_font.render(f"{getattr(active_sono, 'sonar_name', 'ACTIVE DICASS')}  CH {active_sono.channel}", False, panel_colour)
+        header = title_font.render(f"{getattr(active_sono, 'sonar_name', 'SSQ-62 DICASS')}  CH {active_sono.channel}", False, panel_colour)
         data_Surface.blit(header, (slot_rect.x + 12, slot_rect.y + 58))
 
-        rows = [
+        rows = [] if hasattr(active_sono, "sonar_name") else [BUOY_FULL_NAMES["SSQ-62(DICASS)"]]
+        rows += [
             f"State: {status['state']}",
             f"Sweep: {active_sono.start_khz:.1f}-{active_sono.end_khz:.1f} kHz",
             f"Now: {status['freq_hz']:.0f} Hz  SL: {status['source_db']:.0f} dB",
             f"Cycle: {status['cycle_elapsed']:.1f}/{status['total_cycle']:.1f}s",
             f"Nearest contact: {nearest_text}",
-            f"Layer: {local_water().layer_band()[0]:.0f}-{local_water().layer_band()[1]:.0f} m  Bottom clutter: {clutter_level:.1f} dB",
-            f"Depth: {buoy_depth_m(active_sono) / 0.3048:.0f} ft",
+            f"Layer: {depth_shown(local_water().layer_band()[0]):.0f}-{depth_text(local_water().layer_band()[1])}  Bottom clutter: {clutter_level:.1f} dB",
+            f"Depth: {depth_text(buoy_depth_m(active_sono))}",
             f"Lat {lat:.4f}  Lon {lon:.4f}"
         ]
 
@@ -10480,6 +10345,7 @@ class SpectrogramSlot:
         )
         self.draw_frequency_markers(spec_rect)
         self.draw_narrowband_boundaries(spec_rect)
+        self.draw_marker_line(spec_rect)
 
         # --- Mouse position ---
         mouse_x, mouse_y = pygame.mouse.get_pos()
@@ -10562,9 +10428,9 @@ class SpectrogramSlot:
                             nearest_distance = distance
                     if nearest is not None and nearest_distance <= 18:
                         bearing_text = f"{nearest['bearing']:.0f} deg"
-                    tooltip_text = f"{x_value_at_mouse:.0f} Hz   {amplitude_text}   BRG {bearing_text}   {seconds_ago:.2f}s"
+                    tooltip_text = f"{x_value_at_mouse:.1f} Hz   {amplitude_text}   BRG {bearing_text}   {seconds_ago:.2f}s"
                 else:
-                    tooltip_text = f"{x_value_at_mouse:.0f} Hz   {amplitude_text}   {seconds_ago:.2f}s"
+                    tooltip_text = f"{x_value_at_mouse:.1f} Hz   {amplitude_text}   {seconds_ago:.2f}s"
                 tooltip_surf = spectro_to_use.tooltip_font.render(tooltip_text, True, cursor_colour)
                 tooltip_bg = pygame.Surface(
                     (tooltip_surf.get_width() + 8, tooltip_surf.get_height() + 6),
@@ -12768,7 +12634,8 @@ def add_contact_creation_row_for_contact(contact, range_nm=0):
     row.set_team(getattr(contact, "team", "Neutral"))
     row.sub_speed_textbox.set_text(str(int(round(float(getattr(contact, "speed", 0) or 0)))))
     row.sub_bearing_textbox.set_text(str(int(round(float(getattr(contact, "bearing", 0) or 0)))))
-    row.sub_depth_textbox.set_text(str(int(round(float(getattr(contact, "depth", 0) or 0)))))
+    row.depth_entered = float(getattr(contact, "depth", 0) or 0)
+    row.sub_depth_textbox.set_text(f"{depth_shown(row.depth_entered):.0f}")
     row.update_from_textboxes()
     row.defined_contact_track = getattr(contact, "track_number", None)
     update_contact_define_scroll_area()
@@ -13378,6 +13245,15 @@ def contact_radial_velocity_towards_receiver_mps(contact, receiver_lat, receiver
     return velocity_north * receiver_unit_north + velocity_east * receiver_unit_east
 
 
+def doppler_text(rest_hz, heard_hz):
+    """How far a tone has moved, and the speed towards the buoy that does it (minus is away)."""
+    shift = heard_hz - rest_hz
+    if heard_hz <= 0:
+        return ""
+    knots = SOUND_SPEED_MPS * shift / heard_hz * 3600.0 / 1852.0
+    return f"{shift:+.1f} Hz" + (f"  {knots:+.1f} kt" if abs(knots) < 100 else "")
+
+
 def doppler_shifted_frequency(freq_hz, contact, receiver_lat, receiver_lon):
     radial_towards_receiver = contact_radial_velocity_towards_receiver_mps(contact, receiver_lat, receiver_lon)
     radial_towards_receiver = max(-80.0, min(80.0, radial_towards_receiver))
@@ -13658,22 +13534,22 @@ def water_impact_signal(t, fs, duration, sono_channel):
     return signal
 
 
-def water_impact_audible(sono_channel, max_distance_nm=4):
+WATER_IMPACT_BRIGHTNESS = 40  # of 255, for a splash right beside the buoy
+
+
+def water_impact_level(sono_channel, max_distance_nm=4):
+    """How strongly a splash shows on this buoy's waterfall now, 0 to 1."""
     sono = get_sonobuoy_by_channel(sono_channel)
     if sono is None:
-        return False
+        return 0.0
     sono_pos = pygame.Vector2(sono.x, sono.y)
-    now = time.time()
+    now, level = time.time(), 0.0
     for splash in splash_effects:
-        if now - float(splash.get("start", now)) > 0.65:
-            continue
-        if world_distance_nm(pygame.Vector2(splash.get("pos", sono_pos)), sono_pos) <= max_distance_nm:
-            return True
-    return False
-
-
-
-
+        age = now - float(splash.get("start", now))
+        distance_nm = world_distance_nm(pygame.Vector2(splash.get("pos", sono_pos)), sono_pos)
+        if 0 <= age <= 0.65 and distance_nm <= max_distance_nm:
+            level = max(level, (1 - age / 0.65) * (1 - distance_nm / max_distance_nm))
+    return level
 
 
 def buoy_place(sono_channel):
@@ -13952,9 +13828,9 @@ def draw_xbt_readout(surface, profile, left, top, width, hover_depth):
         layer_text = "None found" if profile.finished() else "---"
     else:
         complete = depth_now >= profile.layer_band()[1]
-        layer_text = f"{layer[0]:.0f} - {layer[1]:.0f} m" if complete else f"{layer[0]:.0f} m and below"
+        layer_text = f"{depth_shown(layer[0]):.0f} - {depth_text(layer[1])}" if complete else f"{depth_text(layer[0])} and below"
     rows = [
-        ("Depth", f"{shown_depth:.0f} m"),
+        ("Depth", depth_text(shown_depth)),
         ("Temp", f"{profile.temp_at(shown_depth):.1f} C"),
         ("Sound speed", f"{profile.speed_at(shown_depth):.1f} m/s"),
         None,
@@ -14170,11 +14046,12 @@ def draw_ray_trace_graph(surface, result, rect):
     bottom = result.get("bottom")
     if bottom:
         deepest = max(depth for _, depth in bottom)
-        max_depth = max(50.0, math.ceil(deepest * 1.1 / 50.0) * 50.0)
+        step = 50.0 if depth_unit == "m" else 200.0 * FOOT_M  # so the scale has round numbers
+        max_depth = max(1, math.ceil(deepest * 1.1 / step)) * step
     for i in range(5):
         y = plot_rect.top + i / 4 * plot_rect.height
         pygame.draw.line(surface, grid, (plot_rect.left, y), (plot_rect.right, y), 1)
-        depth_label = tick_font.render(f"{int(i / 4 * max_depth)}", True, text_colour)
+        depth_label = tick_font.render(depth_text(i / 4 * max_depth), True, text_colour)
         surface.blit(depth_label, (rect.left + 4, y - depth_label.get_height() // 2))
     for i in range(4):
         x = plot_rect.left + i / 3 * plot_rect.width
@@ -14307,11 +14184,11 @@ def draw_xbt_panel(surface):
         status = "Ready for a ray trace."
     elif status == XBT_WAIT_TEXT:
         left = (profile.probe_max - profile.probe_depth()) / xbt_fall_rate()
-        status = f"Probe at {profile.probe_depth():.0f} m of {profile.probe_max:.0f} m. Ray trace in {left:.0f} s."
+        status = f"Probe at {depth_text(profile.probe_depth())} of {depth_text(profile.probe_max)}. Ray trace in {left:.0f} s."
         if ray_trace_mode == "WAIT":
             status += " Then click the end point."
     if ray_trace_result is not None and hover_depth is not None:
-        status = f"{hover_depth:.0f} m: {profile.temp_at(hover_depth):.1f} C, {profile.speed_at(hover_depth):.1f} m/s"
+        status = f"{depth_text(hover_depth)}: {profile.temp_at(hover_depth):.1f} C, {profile.speed_at(hover_depth):.1f} m/s"
     surface.blit(small.render(status, True, TAC_DIM), (panel_rect.left + 14, panel_rect.bottom - 22))
 
 
@@ -14371,10 +14248,9 @@ def right_display_pos_to_world(internal_pos):
 def measurement_snap_candidates():
     candidates = []
     for contact in contacts:
-        if is_dicass_ping_contact(contact) or not contact_is_radar_visible(contact):
-            continue
-        if hasattr(contact, "contact_lat") and hasattr(contact, "contact_long"):
-            candidates.append(pygame.Vector2(latlong_to_pix(contact.contact_lat, contact.contact_long)))
+        place = None if is_dicass_ping_contact(contact) else shown_contact_latlon(contact)
+        if place is not None:
+            candidates.append(pygame.Vector2(latlong_to_pix(*place)))
 
     for sono in sono_array:
         candidates.append(pygame.Vector2(sono.x, sono.y))
@@ -15489,13 +15365,16 @@ def apply_nav_command_entries(format_fields=True):
     global ownship_commanded_heading, ownship_commanded_speed, ownship_commanded_depth
     ownship_commanded_heading = clamp_float(nav_heading_entry.get_text(), ownship_commanded_heading, 0.0, 359.9) % 360
     ownship_commanded_speed = clamp_float(nav_speed_entry.get_text(), ownship_commanded_speed, 0.0, 45.0 if player_is_surface_ship() else 35.0)
-    ownship_commanded_depth = clamp_float(nav_depth_entry.get_text(), ownship_commanded_depth, 0.0, 2000.0)
+    try:
+        ownship_commanded_depth = max(0.0, min(2000.0, depth_typed(nav_depth_entry.get_text(), ownship_commanded_depth)))
+    except ValueError:
+        pass
     if not player_is_submarine():
         ownship_commanded_depth = 0.0
     if format_fields:
         nav_heading_entry.set_text(f"{ownship_commanded_heading:03.0f}")
         nav_speed_entry.set_text(f"{ownship_commanded_speed:.1f}")
-        nav_depth_entry.set_text(f"{ownship_commanded_depth:.0f}")
+        nav_depth_entry.set_text(f"{depth_shown(ownship_commanded_depth):.0f}")
 
 
 def import_ownship_route_from_nav_entry():
@@ -15531,7 +15410,7 @@ def update_ship_sub_ownship(dt_seconds):
         ownship_commanded_depth = ownship_current_depth if player_is_submarine() else 0.0
         nav_heading_entry.set_text(f"{ownship_commanded_heading:03.0f}")
         nav_speed_entry.set_text(f"{ownship_commanded_speed:.1f}")
-        nav_depth_entry.set_text(f"{ownship_commanded_depth:.0f}")
+        nav_depth_entry.set_text(f"{depth_shown(ownship_commanded_depth):.0f}")
 
     if ownship_route_active and ownship_route_index < len(ownship_route_waypoints):
         target_world = ownship_route_waypoints[ownship_route_index]
@@ -15699,7 +15578,7 @@ def stop_search_edit():
     global search_editing
     search_editing = None
     search_pattern_save_reference_button.set_text("SAVE REF")
-    search_pattern_title.set_text("Search Pattern")
+    search_pattern_title.set_text("SEARCH PATTERN")
 
 
 def edit_search_reference(reference):
@@ -15729,9 +15608,10 @@ def edit_search_reference(reference):
         search_pattern_imported = True
         update_search_pattern_output()
         refresh_search_pattern_buoy_points()
+    place_search_pattern_panel()
     search_editing = reference
     search_pattern_save_reference_button.set_text("SAVE CHANGES")
-    search_pattern_title.set_text(f"Search Pattern - {reference['label']}")
+    search_pattern_title.set_text(f"SEARCH PATTERN - {reference['label']}")
     search_pattern_status_label.set_text(f"Editing {reference['label']}.")
 
 
@@ -16082,22 +15962,21 @@ def copy_latlon_at_screen_pos(screen_pos):
     if world_pos is None:
         return False
 
-    lat_value, lon_value = pix_to_latlong(world_pos.x, world_pos.y)
-    decimal_text = f"{lat_value:.5f}, {lon_value:.5f}"
-    nav_text = latlon_to_navigraph(lat_value, lon_value)
-    clipboard_text = f"{decimal_text}\n{nav_text}"
+    return copy_position(*pix_to_latlong(world_pos.x, world_pos.y))
 
-    try:
-        if hasattr(pygame.scrap, "get_init") and not pygame.scrap.get_init():
-            pygame.scrap.init()
-        pygame.scrap.put(pygame.SCRAP_TEXT, clipboard_text.encode("utf-8"))
-        print(f"Copied lat/lon: {decimal_text} ({nav_text})")
-        if search_pattern_panel.visible:
-            search_pattern_status_label.set_text(f"Copied {nav_text}")
-        return True
-    except Exception as exc:
-        print(f"Copy lat/lon failed: {exc}")
-        return False
+
+def position_text(lat_deg, lon_deg):
+    """What is copied: decimal degrees, and the same for a flight planner."""
+    return f"{lat_deg:.5f}, {lon_deg:.5f}\n{latlon_to_navigraph(lat_deg, lon_deg)}"
+
+
+def place_search_pattern_panel():
+    """Open on the side of the map away from the pattern."""
+    width = canvas_width - LEFT_PANEL_WIDTH
+    shown = [map_layer.translate_point(point)[0] for point in search_pattern_waypoints]
+    middle = sum(min(max(x, 0), width) for x in shown) / len(shown) if shown else 0
+    left = LEFT_PANEL_WIDTH + 10 if middle > width / 2 else canvas_width - SIDE_PANEL_W - 10
+    set_registered_ui_base_rect(search_pattern_panel, pygame.Rect((left, search_pattern_base_rect.y), search_pattern_base_rect.size))
 
 
 def open_search_pattern_panel(world_pos):
@@ -16107,6 +15986,7 @@ def open_search_pattern_panel(world_pos):
     search_pattern_heading_entry.set_text(f"{int(round(hdg)) % 360:03d}")
     set_search_pattern_panel_visible(True)
     generate_search_pattern()
+    place_search_pattern_panel()
 
 
 def draw_search_pattern_buoy_points(surface, buoy_points, colour=(120, 255, 160), label_prefix="B"):
@@ -16824,8 +16704,50 @@ def send_crew_event(event, **details):
     send_multiplayer_payload(sock, payload, "crew message", include_peers=True)
 
 
+# --- AUTO WATERFALL: a buoy we drop goes on an empty display once it is in the water ---
+auto_waterfall = False
+buoys_expected = {}  # channel: when it was dropped
+
+
+def set_auto_waterfall(on, save=True):
+    global auto_waterfall
+    auto_waterfall = bool(on)
+    auto_waterfall_button.set_text("ON" if auto_waterfall else "OFF")
+    apply_state_colour(auto_waterfall_button, pygame.Color("#99C979" if auto_waterfall else "#b13b3b"))
+    auto_waterfall_button.rebuild()
+    if save:
+        save_choice("auto_waterfall", auto_waterfall)
+
+
+def expect_buoy(selection, channel):
+    if auto_waterfall and selection in ("SSQ-53D(DIFAR)", "SSQ-62(DICASS)"):
+        buoys_expected[int(channel or 0)] = time.time()
+
+
+def show_dropped_buoys():
+    if not buoys_expected or in_menu:
+        return
+    working = {int(buoy.channel) for buoy in sono_array + active_sono_array if is_numeric_channel(buoy.channel)}
+    for channel, dropped in list(buoys_expected.items()):
+        if time.time() - dropped > 300:
+            del buoys_expected[channel]
+        if channel not in working or str(channel) not in sono_channel_array:
+            continue
+        buoys_expected.pop(channel, None)
+        shown = [int(slot.selected) if is_numeric_channel(slot.selected) else None for slot in spectrogram_slot_array]
+        free = next((slot for slot, now in zip(spectrogram_slot_array, shown) if now not in working), None)
+        if channel in shown or free is None:
+            continue
+        free.selected = channel
+        buoy = free.get_passive_sonobuoy_for_slot()
+        if buoy is not None:
+            free.bearing_lines_visible = getattr(buoy, "bearing_lines_visible", True)
+        free.update_ui()
+
+
 def crew_buoy_away(selection, channel, release):
     """We launched a sonobuoy: take it out of the aircraft, and tell the crew."""
+    expect_buoy(selection, channel)
     ours, holder = p8_cockpit.multi_crew(), crew_stores_holder()
     p8_cockpit.spend()
     if holder is not None:
@@ -16841,6 +16763,7 @@ def apply_crew_event(packet, now):
         if packet.get("spend") == MULTIPLAYER_ID:
             p8_cockpit.spend()
         start, channel = received_buoy_release(packet.get("release")), int(packet.get("channel"))
+        expect_buoy(packet.get("selection"), channel)
         # When we host, the launch request itself makes the buoy fall here.
         if start is not None and 1 <= channel <= 99 and not multiplayer_is_host_role():
             release_buoy(channel, None, start=start)
@@ -17573,7 +17496,7 @@ def multiplayer_aircraft_tag(peer):
         parts.append(str(peer.get("team", "BLUFOR")).upper())
         parts.append(f"{float(peer.get('speed', 0) or 0):.0f}KT")
         if player_type == "Submarine":
-            parts.append(f"D{float(peer.get('depth', 0) or 0):.0f}")
+            parts.append("D" + depth_text(peer.get("depth", 0)).replace(" ", "").upper())
     return " ".join(parts)
 
 
@@ -17710,6 +17633,8 @@ def handle_multiplayer_packet(packet, addr, now):
             apply_multiplayer_hf_order(packet)
         elif multiplayer_is_host_role() and packet.get("action") == "vlf":
             apply_multiplayer_vlf(packet)
+        elif multiplayer_is_host_role() and packet.get("action") == "mark":
+            apply_multiplayer_mark(packet)
         elif multiplayer_is_host_role() and packet.get("action") == "contact_command":
             apply_multiplayer_contact_command(packet)
         return
@@ -18296,6 +18221,11 @@ def draw_radar_display(surface):
         surface, player_world, center, radar_radius, pixels_per_nm, rotation_deg
     )
 
+    def remembered_point(place_lat, place_lon):
+        point = radar_point_from_world(pygame.Vector2(latlong_to_pix(place_lat, place_lon)), player_world, center, pixels_per_nm, rotation_deg)
+        return point if center.distance_to(point) <= radar_radius else None
+
+    draw_remembered_contacts(surface, remembered_point, rotation_deg, 22)
     for contact in contacts:
         if not hasattr(contact, "contact_lat") or not hasattr(contact, "contact_long"):
             continue
@@ -18419,6 +18349,127 @@ def draw_contact_map_trails(surface):
         draw_fading_trail(surface, contact.trail, map_layer.translate_point, contact_display_colour(contact), 2)
 
 
+# --- Active contacts after the last echo: their pings stay, and they are carried on along their last course ---
+ACTIVE_MEMORY_S = 300.0
+CEP_START_NM = 0.1
+CEP_GROWTH_KT = 3.0  # half the submarines in the game stay inside a circle growing this fast
+CEP_GROWTH_PART = 0.35  # of the speed, for something faster
+CEP_SHOWN_AFTER_S = 5.0  # longer than the gap between two pings
+active_memory_visible = True
+active_memory = {}  # (track, name): what was known at the last sight of it
+
+
+def memory_key(contact):
+    return getattr(contact, "track_number", 0), getattr(contact, "name", "")
+
+
+def update_active_memory():
+    """Main loop, once it is known what can be seen: note where each pinged contact is, and forget the old ones."""
+    now = time.time()
+    own = selected_ownship_control_contact()
+    for contact in contacts:
+        if contact is own or is_dicass_ping_contact(contact):
+            continue
+        key = memory_key(contact)
+        note = active_memory.get(key)
+        if note is not None:
+            note["contact"], note["here"] = contact, now
+        if contact_is_radar_visible(contact) and (note is not None or getattr(contact, "active_detected_until", 0) > now):
+            pings = [ping for ping in note["pings"] if now - ping["time"] < ACTIVE_MEMORY_S] if note else []
+            ping_id = getattr(contact, "active_ping_id", None)
+            if ping_id is not None and all(ping["id"] != ping_id for ping in pings):
+                pings.append({"id": ping_id, "time": now, "lat": float(contact.contact_lat), "lon": float(contact.contact_long)})
+            contact.active_ping_id = None
+            active_memory[key] = {
+                "pings": pings, "speed": float(getattr(contact, "speed", 0) or 0),
+                "contact": contact, "here": now, "time": now, "lat": float(contact.contact_lat), "lon": float(contact.contact_long),
+                "bearing": float(getattr(contact, "bearing", 0) or 0), "motion": radar_contact_tag(contact).split("\n")[1],
+                "sections": contact_panel_sections(contact)[1:],
+            }
+    for key, note in list(active_memory.items()):
+        # A contact sunk or deleted is gone for good; one that a network packet left out comes back.
+        if now - note["time"] > ACTIVE_MEMORY_S or now - note["here"] > 5.0:
+            del active_memory[key]
+
+
+def remembered(contact):
+    """The last known place of a contact that can't be seen now, or None."""
+    note = active_memory.get(memory_key(contact)) if active_memory_visible else None
+    if note is None or time.time() - note["time"] > ACTIVE_MEMORY_S or contact_is_radar_visible(contact):
+        return None
+    return note
+
+
+def assumed_track(note):
+    """(latitude, longitude, CEP in NM) if it kept its last course and speed. CEP: as likely inside as outside."""
+    hours = max(0.0, time.time() - note["time"]) / 3600.0
+    place = destination_from_bearing(note["lat"], note["lon"], note["bearing"], note["speed"] * hours)
+    return *place, CEP_START_NM + max(CEP_GROWTH_KT, CEP_GROWTH_PART * note["speed"]) * hours
+
+
+def shown_contact_latlon(contact):
+    """Where the contact is drawn: live, assumed, or None when it isn't."""
+    if contact_is_radar_visible(contact):
+        return contact.contact_lat, contact.contact_long
+    note = remembered(contact)
+    return assumed_track(note)[:2] if note else None
+
+
+def memory_age_text(note):
+    minutes, seconds = divmod(int(time.time() - note["time"]), 60)
+    return f"{minutes}:{seconds:02d}"
+
+
+def draw_remembered_contacts(surface, to_screen, rotation_deg=0, size=24):
+    """The pings that found each contact and, once it is lost, its assumed track with the CEP round it."""
+    if not active_memory_visible:
+        return
+    now, area = time.time(), surface.get_rect()
+
+    def line(start, end, colour, width=1):
+        seen = start is not None and end is not None and area.clipline(start, end)
+        if seen:
+            pygame.draw.line(surface, colour, *seen, width)
+
+    for contact in contacts:
+        note = active_memory.get(memory_key(contact))
+        if note is None:
+            continue
+        colour = contact_display_colour(contact)
+
+        def faded(age):
+            part = max(0.35, 0.9 - 0.55 * age / ACTIVE_MEMORY_S)
+            return tuple(int(value * part) for value in colour[:3])
+
+        for ping in note["pings"]:
+            point = to_screen(ping["lat"], ping["lon"]) if now - ping["time"] < ACTIVE_MEMORY_S else None
+            if point is not None and area.collidepoint(point):
+                pygame.draw.circle(surface, faded(now - ping["time"]), (int(point[0]), int(point[1])), 3)
+        note = remembered(contact)
+        if note is None:
+            continue
+        age = now - note["time"]
+        place_lat, place_lon, cep = assumed_track(note)
+        point = to_screen(place_lat, place_lon)
+        labels = [radar_contact_tag(contact).split("\n")[0], note["motion"], memory_age_text(note)]
+        if age >= CEP_SHOWN_AFTER_S:
+            labels.append(f"CEP {cep:.1f} NM")
+            ring = [to_screen(*corner) for corner in possub.circle(place_lat, place_lon, cep, 72)]
+            for index in range(0, 72, 2):
+                line(ring[index], ring[index + 1], faded(age), 2)
+            line(to_screen(note["lat"], note["lon"]), point, faded(age))
+        if point is None or not area.inflate(120, 120).collidepoint(point):
+            continue
+        card, middle = pygame.Surface((220, 120), pygame.SRCALPHA), pygame.Vector2(60, 60)
+        draw_contact_direction_line(card, middle, note["bearing"], rotation_deg, size * 1.25, colour, 1)
+        blit_contact_icon(card, contact, middle, size)
+        pygame.draw.line(card, colour, (70, 50), (82, 40), 1)
+        for index, text in enumerate(labels):
+            card.blit(font.render(text, True, colour), (85, 26 + index * 14))
+        card.set_alpha(int(230 - 140 * age / ACTIVE_MEMORY_S))
+        surface.blit(card, (int(point[0]) - 60, int(point[1]) - 60))
+
+
 def draw_visible_contacts_on_map(surface):
     surface_rect = surface.get_rect()
     for contact in contacts:
@@ -18495,6 +18546,21 @@ def launch_cockpit_torpedo():
         sono_selection = before
 
 
+BUOY_FULL_NAMES = {
+    "SSQ-53D(DIFAR)": "DIRECTIONAL FREQUENCY ANALYSIS AND RECORDING",
+    "SSQ-62(DICASS)": "DIRECTIONAL COMMAND ACTIVATED SONOBUOY SYSTEM",
+    "SSQ-36B(XBT)": "EXPENDABLE BATHYTHERMOGRAPH",
+}
+
+
+def draw_buoy_full_name(surface):
+    """Under the launch bar's list: what the letters stand for."""
+    name = BUOY_FULL_NAMES.get(sono_selection)
+    if in_menu or not controls_panel.visible or not name:
+        return
+    surface.blit(cached_sys_font(TAC_FONT, 11).render(name, True, TAC_DIM), (411, 1059))
+
+
 def draw_buoy_avail_light(surface):
     """The same light as in the cockpit, over the launch button."""
     crew_stores = crew_stores_left()
@@ -18548,6 +18614,91 @@ def launch_selected(from_cockpit=False):
     if from_cockpit:
         sonoArmed = armed_before
     sync_arm_button_style()
+
+
+# --- DROP KEY: drops a sonobuoy with one key, also while the simulator has the keyboard ---
+SIMULATOR_PROGRAMS = ("flightsimulator.exe", "flightsimulator2024.exe", "x-plane.exe")
+DROP_KEY_CHOICES = [code for code in range(8, 255) if code not in (16, 17, 18, 27, 91, 92)]  # not Esc, Windows, or Shift without a side
+drop_key = None  # Windows key code
+drop_key_asking = False
+drop_key_down = True  # held already, so it doesn't count as a press
+
+
+def key_state(code):
+    """(down now, pressed since the last look)"""
+    state = ctypes.windll.user32.GetAsyncKeyState(int(code))
+    return bool(state & 0x8000), bool(state & 1)
+
+
+def key_name(code):
+    if code is None:
+        return "NONE"
+    user32 = ctypes.windll.user32
+    extended = code in (33, 34, 35, 36, 37, 38, 39, 40, 45, 46, 111, 144, 163, 165)
+    name = ctypes.create_unicode_buffer(40)
+    user32.GetKeyNameTextW((user32.MapVirtualKeyW(code, 0) << 16) | (extended << 24), name, 40)
+    return name.value.upper() or f"KEY {code}"
+
+
+def program_in_front():
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.GetForegroundWindow.restype = kernel32.OpenProcess.restype = ctypes.c_void_p
+    number = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(user32.GetForegroundWindow()), ctypes.byref(number))
+    process = kernel32.OpenProcess(0x1000, False, number.value)
+    if not process:
+        return ""
+    path, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+    found = kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(process), 0, path, ctypes.byref(size))
+    kernel32.CloseHandle(ctypes.c_void_p(process))
+    return os.path.basename(path.value).lower() if found else ""
+
+
+def typing_in_vasw():
+    return mark_draft is not None or any(isinstance(element, (pygame_gui.elements.UITextEntryLine, pygame_gui.elements.UITextEntryBox)) for element in (manager.focused_set or ()))
+
+
+def set_drop_key(code, save=True):
+    global drop_key, drop_key_asking, drop_key_down
+    drop_key = code if code in DROP_KEY_CHOICES else None
+    drop_key_asking, drop_key_down = False, True
+    drop_key_button.set_text(key_name(drop_key))
+    if save:
+        save_choice("drop_key", drop_key)
+
+
+def ask_drop_key():
+    global drop_key_asking
+    drop_key_asking = not drop_key_asking
+    for code in DROP_KEY_CHOICES:
+        key_state(code)  # forget what was pressed before
+    drop_key_button.set_text("PRESS A KEY" if drop_key_asking else key_name(drop_key))
+
+
+def update_drop_key():
+    """Main loop: the key being chosen, or a press of the chosen one."""
+    global drop_key_down
+    if drop_key_asking:
+        if in_menu or not settings_panel_visible or key_state(27)[0]:
+            ask_drop_key()
+        elif pygame.key.get_focused():
+            code = next((code for code in DROP_KEY_CHOICES if key_state(code)[0]), None)
+            if code is not None:
+                set_drop_key(code)
+        return
+    if drop_key is None:
+        return
+    down, tapped = key_state(drop_key)
+    pressed = (down or tapped) and not drop_key_down
+    drop_key_down = down
+    if not pressed or in_menu:
+        return
+    if typing_in_vasw() if pygame.key.get_focused() else program_in_front() not in SIMULATOR_PROGRAMS:
+        return
+    if sono_selection not in BUOY_SELECTIONS and sono_selection != "SSQ-36B(XBT)":
+        notify("Nothing dropped: select a sonobuoy first.", "warn")
+        return
+    launch_selected(from_cockpit=True)  # the key is its own ARM
 
 
 def draw_contact_creation_range_circles(surface):
@@ -20087,7 +20238,7 @@ def order_reply():
 def order_add():
     choice = dropdown_value(order_type_dropdown.selected_option)
     try:
-        lines = hf_orders.order_lines(choice, order_value_entry.get_text())
+        lines = hf_orders.order_lines(choice, order_value_entry.get_text(), depth_unit == "ft")
     except ValueError as exc:
         order_note(str(exc))
         return
@@ -20182,7 +20333,7 @@ def draw_hf_orders(surface):
     for text, x in (("TO (SUB NAME)", 24), ("FROM", 226), ("PRECEDENCE", 398), ("FREQ kHz", 560), ("CYPHER KEY", 672)):
         surface.blit(label_font.render(text, True, TAC_DIM), (x, 88))
     choice = dropdown_value(order_type_dropdown.selected_option)
-    hint = hf_orders.ORDER_TYPES[choice][0] if choice in hf_orders.ORDER_TYPES else "Several orders at once"
+    hint = hf_orders.value_hint(choice, depth_unit == "ft")
     surface.blit(label_font.render("ORDER", True, TAC_DIM), (24, 156))
     surface.blit(label_font.render(hint or "No value needed", True, TAC_DIM), (326, 156))
     hf_draw_button(surface, pygame.Rect(738, 174, 124, 30), "ADD ORDER", order_add)
@@ -20253,7 +20404,7 @@ def vlf_add():
         vlf_note(f"Up to {vlf_comms.MAX_WORDS} words in one message.")
         return
     try:
-        vlf_lines_added.append(vlf_comms.word_line(dropdown_value(vlf_word_dropdown.selected_option), vlf_value_entry.get_text()))
+        vlf_lines_added.append(vlf_comms.word_line(dropdown_value(vlf_word_dropdown.selected_option), vlf_value_entry.get_text(), depth_unit == "ft"))
     except ValueError as exc:
         vlf_note(str(exc))
         return
@@ -20366,7 +20517,7 @@ def draw_downlink(surface):
         surface.blit(label_font.render(text, True, TAC_DIM), (x, 88))
     word = dropdown_value(vlf_word_dropdown.selected_option)[:3]
     surface.blit(label_font.render("WORD", True, TAC_DIM), (24, 156))
-    surface.blit(label_font.render(vlf_comms.WORDS[word][1] or "No value needed", True, TAC_DIM), (326, 156))
+    surface.blit(label_font.render(vlf_comms.value_hint(word, depth_unit == "ft") or "No value needed", True, TAC_DIM), (326, 156))
     hf_draw_button(surface, pygame.Rect(738, 174, 124, 30), "ADD WORD", vlf_add)
 
     list_rect = pygame.Rect(24, 216, width - 48, vlf_comms.MAX_WORDS * 30)
@@ -20492,6 +20643,7 @@ MAP_OPTIONS = (
     ("DEPTH LINES", "depth_lines_visible"), ("DEPTH NUMBERS", "depth_labels_visible"),
     ("SEA SHADING", "sea_shading_visible"),
     ("POSSUB AREAS", "possub_visible"), ("MAD MARKS", "mad_marks_visible"),
+    ("ACTIVE MEMORY", "active_memory_visible"),
 )
 map_options_open = False
 searches_open = False
@@ -20517,7 +20669,8 @@ register_ui_element(possub_entry, possub_entry.relative_rect)
 
 def map_options_shown():
     return (
-        not in_menu and display_mode in ("MAP", "RADAR") and sim_object_track is None and not search_pattern_panel.visible
+        not in_menu and display_mode in ("MAP", "RADAR") and sim_object_track is None
+        and not search_pattern_panel.visible and not settings_panel_visible
     )
 
 
@@ -20538,8 +20691,20 @@ def possub_shown_areas():
     return possub_areas + host_possubs() if possub_visible else []
 
 
+def without_own(shared, own):
+    """The host's marks, less those we sent it: they are already here."""
+    ours = [mark_key(area) for area in own]
+    return [area for area in shared if mark_key(area) not in ours] if multiplayer_role == "JOIN" else []
+
+
+def mark_key(area):
+    if "circle" in area:
+        return tuple(round(value, 3) for value in area["circle"])
+    return tuple((round(lat, 3), round(lon, 3)) for lat, lon in area["points"])
+
+
 def host_possubs():
-    return possub_shared if multiplayer_role == "JOIN" else []
+    return without_own(possub_shared, possub_areas)
 
 
 def changed_possubs():
@@ -20555,8 +20720,15 @@ def possubs_for_state():
         points += len(area["points"]) + 4
         if points > 400:
             break
-        sent.append({"label": area["label"], "time": area["time"], "points": [[round(value, 5) for value in point] for point in area["points"]]})
+        sent.append(mark_to_mp(area))
     return sent[::-1]
+
+
+def mark_to_mp(area):
+    packed = {"label": area["label"], "time": area["time"], "points": [[round(value, 5) for value in point] for point in area["points"]]}
+    if "circle" in area:
+        packed["circle"] = [round(value, 5) for value in area["circle"]]
+    return packed
 
 
 def receive_possubs(items):
@@ -20567,29 +20739,50 @@ def receive_possubs(items):
         changed_possubs()
 
 
-def add_possub(text):
-    """DRAW AREA: turn the text into a yellow area, or say what is wrong with it."""
-    global possub_message, possub_visible
-    try:
-        corners, _ = possub.polygon(possub.parse(text))
-    except possub.BadCoordinates as exc:
-        possub_message = (str(exc), TAC_AMBER)
-        return None
-    if len(possub_areas) >= 50:
-        possub_message = ("50 areas is the most there can be. Delete one first.", TAC_AMBER)
-        return None
+def free_label(wanted):
+    """The label it came with, or the next number if that one is taken."""
+    if wanted and all(area["label"] != wanted for area in possub_areas):
+        return wanted
     numbers = [int(area["label"][7:]) for area in possub_areas if re.fullmatch(r"POSSUB \d+", area["label"])]
-    area = {
-        "label": f"POSSUB {max(numbers, default=0) + 1}", "points": corners,
-        "time": datetime.datetime.now(datetime.timezone.utc).strftime("%H%MZ"),
-    }
-    possub_areas.append(area)
+    return f"POSSUB {max(numbers, default=0) + 1}"
+
+
+def add_mark(mark):
+    """Put an area on the map. None if there are too many."""
+    global possub_visible
+    if len(possub_areas) >= 50:
+        return None
+    mark["label"] = free_label(mark.get("label"))
+    mark["time"] = mark.get("time") or datetime.datetime.now(datetime.timezone.utc).strftime("%H%MZ")
     possub_visible = True
-    text = f"{area['label']} drawn from {len(corners)} points."
-    possub_message = (text, TAC_GREEN)
-    possub_entry.set_text("")
+    possub_areas.append(mark)
     changed_possubs()
-    return area
+    return mark
+
+
+def add_marks_from_text(text):
+    """(marks added, message, went well?)"""
+    try:
+        marks = possub.read_marks(text)
+    except possub.BadCoordinates as exc:
+        return [], str(exc), False
+    added = [mark for mark in map(add_mark, marks) if mark is not None]
+    if len(added) < len(marks):
+        return added, "50 areas is the most there can be. Delete one first.", False
+    if len(added) > 1:
+        return added, f"{len(added)} areas drawn.", True
+    size = f"{added[0]['circle'][2]:g} NM" if "circle" in added[0] else f"{len(added[0]['points'])} points"
+    return added, f"{added[0]['label']} drawn, {size}.", True
+
+
+def add_possub(text):
+    """DRAW AREA: turn the text into yellow areas, or say what is wrong with it."""
+    global possub_message
+    added, message, fine = add_marks_from_text(text)
+    possub_message = (message, TAC_GREEN if fine else TAC_AMBER)
+    if fine:
+        possub_entry.set_text("")
+    return added[-1] if added else None
 
 
 def delete_possub(area):
@@ -20688,6 +20881,8 @@ def draw_possub_panel(surface, mouse):
     draw_small_button(surface, pygame.Rect(entry.x, y, 100, 26), "DRAW AREA", lambda: add_possub(possub_entry.get_text()), mouse)
     draw_small_button(surface, pygame.Rect(entry.x + 106, y, 70, 26), "PASTE", paste_possub, mouse)
     draw_small_button(surface, pygame.Rect(entry.x + 182, y, 70, 26), "CLEAR", lambda: (possub_entry.set_text(""), globals().update(possub_message=("", TAC_DIM))), mouse)
+    if possub_areas:
+        draw_small_button(surface, pygame.Rect(entry.x + 258, y, 80, 26), "COPY ALL", lambda: copy_marks(possub_areas), mouse)
     text, colour = possub_message if possub_message[0] else ("54.2, -5.1   54.2N 5.1W   5412N 00506W", TAC_DIM)
     for index, line in enumerate(hf_wrap(text, small, entry.width)[:2]):
         surface.blit(small.render(line, True, colour), (entry.x, y + 32 + index * 14))
@@ -20695,13 +20890,15 @@ def draw_possub_panel(surface, mouse):
         row = pygame.Rect(panel.x + 4, panel.y + 220 + index * POSSUB_ROW_H, panel.width - 8, POSSUB_ROW_H)
         pygame.draw.line(surface, TAC_BAR, (row.x + 8, row.y), (row.right - 8, row.y))
         surface.blit(cached_sys_font(TAC_FONT, 14, True).render(area["label"], True, POSSUB_YELLOW), (row.x + 8, row.y + 5))
-        about = f"{area['time']}   {len(area['points'])} POINTS   {possub.area_nm2(area['points']):,.0f} SQ NM" + ("" if own else "   FROM HOST")
+        size = f"{area['circle'][2]:g} NM RADIUS" if "circle" in area else f"{len(area['points'])} POINTS"
+        about = f"{area['time']}   {size}   {possub.area_nm2(area['points']):,.0f} SQ NM" + ("" if own else "   FROM HOST")
         surface.blit(small.render(about, True, TAC_DIM), (row.x + 8, row.y + 24))
         x = row.right - 60
         if own:
             draw_small_button(surface, pygame.Rect(x, row.y + 10, 52, 24), "DEL", lambda a=area: delete_possub(a), mouse)
             x -= 58
         draw_small_button(surface, pygame.Rect(x, row.y + 10, 52, 24), "SHOW", lambda a=area: show_possub(a), mouse)
+        draw_small_button(surface, pygame.Rect(x - 58, row.y + 10, 52, 24), "COPY", lambda a=area: copy_marks([a]), mouse)
     if len(rows) > fit:
         more = small.render(f"+{len(rows) - fit} MORE", True, TAC_DIM)
         surface.blit(more, (panel.right - more.get_width() - 12, y + 6))
@@ -20709,7 +20906,8 @@ def draw_possub_panel(surface, mouse):
 
 def draw_possub_label(surface, area, centre):
     font_used = cached_sys_font(TAC_FONT, 14, True)
-    for index, line in enumerate((area["label"], area["time"])):
+    size = (f"{area['circle'][2]:g} NM",) if "circle" in area else ()
+    for index, line in enumerate((area["label"], area["time"], *size)):
         text = font_used.render(line, True, POSSUB_YELLOW)
         surface.blit(text, text.get_rect(center=(centre[0], centre[1] - 8 + 16 * index)))
 
@@ -20869,6 +21067,265 @@ def handle_map_options_event(event):
     return False
 
 
+# --- Right-click menu on the map and radar: copy the position, and draw POSSUB areas ---
+MAP_MENU_ROW_H = 28
+MARK_KINDS = {"box": "POSSUB BOX", "circle": "POSSUB RANGE RING"}
+map_menu = None  # {"at": corner on the canvas, "items": [(label, action)]}; no action: a heading
+map_menu_hits = []
+map_menu_press = None  # where the right button went down on open map
+mark_draft = None  # the shape being sized: {"kind", "start": (lat, lon), "typed", "area" when it is an old one}
+
+
+def close_map_menu():
+    global map_menu, mark_draft
+    map_menu = mark_draft = None
+
+
+def pointer_latlon(internal_pos):
+    world = right_display_pos_to_world(pygame.Vector2(internal_pos))
+    return None if world is None else pix_to_latlong(world.x, world.y)
+
+
+def pixel_nm(internal_pos):
+    """How many NM one pixel is, there."""
+    here = pointer_latlon(internal_pos)
+    for step in (8, -8):
+        near = pointer_latlon(pygame.Vector2(internal_pos) + (step, 0))
+        if here is not None and near is not None:
+            return max(1e-6, haversine(*here, *near) / 8)
+    return 0.01
+
+
+def marks_at(lat_deg, lon_deg, reach_nm):
+    """[(mark, ours?)] under the pointer, the smallest first."""
+    if not possub_visible:
+        return []
+    areas = [(area, True) for area in possub_areas] + [(area, False) for area in host_possubs()]
+    found = [
+        item for item in areas if possub.inside(item[0]["points"], lat_deg, lon_deg)
+        or possub.edge_distance_nm(item[0]["points"], lat_deg, lon_deg) <= reach_nm
+    ]
+    return sorted(found, key=lambda item: possub.area_nm2(item[0]["points"]))
+
+
+def open_map_menu(screen_pos):
+    """A right click on open map. A sonobuoy or ship right beside the pointer gives its own position."""
+    global map_menu
+    position = internal_mouse_pos(screen_pos)
+    world = snap_measurement_world(right_display_pos_to_world(position), radius_px=8)
+    if world is None:
+        return
+    spot = pix_to_latlong(world.x, world.y)
+    items = [
+        (possub.write_position(*spot), None), ("COPY COORDS", lambda: copy_position(*spot)),
+        *[(name, lambda kind=kind: start_mark(kind, spot)) for kind, name in MARK_KINDS.items()],
+        ("PASTE", paste_marks),
+    ]
+    for mark, ours in marks_at(*pointer_latlon(position), 7 * pixel_nm(position))[:3]:
+        items += [(f"{mark['label']}  {mark['time']}", None), ("COPY", lambda mark=mark: copy_marks([mark]))]
+        if ours:
+            if multiplayer_role == "JOIN" and multiplayer_host_seen is not None and not player_is_submarine():
+                items.append(("SHARE", lambda mark=mark: share_mark(mark)))
+            if "circle" in mark:
+                items.append(("RESIZE", lambda mark=mark: start_mark("circle", mark["circle"][:2], mark)))
+            items.append(("DELETE", lambda mark=mark: delete_possub(mark)))
+    map_menu = {"at": (int(position.x), int(position.y)), "items": items}
+
+
+def copy_text(text, done):
+    try:
+        pygame.scrap.put_text(text)
+        notify(done, "ok")
+        return True
+    except Exception as exc:
+        notify(f"Could not copy: {exc}", "warn")
+        return False
+
+
+def copy_position(lat_deg, lon_deg):
+    return copy_text(position_text(lat_deg, lon_deg), f"{possub.write_position(lat_deg, lon_deg)} copied")
+
+
+def copy_marks(marks):
+    copy_text("\n\n".join(map(possub.write_mark, marks)), f"{marks[0]['label']} copied" if len(marks) == 1 else f"{len(marks)} areas copied")
+
+
+def paste_marks():
+    try:
+        text = pygame.scrap.get_text()
+    except Exception as exc:
+        notify(f"Could not read the clipboard: {exc}", "warn")
+        return
+    added, message, fine = add_marks_from_text(text)
+    notify(message, "ok" if fine else "warn")
+    if added:
+        show_possub(added[-1])
+
+
+def share_mark(mark):
+    """Give our mark to the host, which passes its marks on to everyone."""
+    sock = ensure_multiplayer_socket()
+    if sock is None or multiplayer_host_seen is None:
+        notify("Not shared: no link to the host.", "warn")
+        return
+    packet = {"kind": "vASW-action", "id": MULTIPLAYER_ID, "action": "mark", "callsign": MULTIPLAYER_CALLSIGN, "mark": mark_to_mp(mark)}
+    try:
+        send_multiplayer_action_payload(sock, json.dumps(packet).encode("utf-8"), "map mark")
+        notify(f"{mark['label']} sent to {multiplayer_host_seen.get('callsign', 'HOST')}", "ok")
+    except OSError as exc:
+        notify(f"Not shared: {exc}", "warn")
+
+
+def apply_multiplayer_mark(packet):
+    """Host: another player's area."""
+    sent = packet.get("mark")
+    if not isinstance(sent, dict) or player_is_submarine():
+        return
+    marks = possub.load([sent])
+    if not marks or any(mark_key(marks[0]) == mark_key(item) for item in possub_areas):
+        return
+    if add_mark(marks[0]) is not None:
+        notify(f"{marks[0]['label']} from {str(packet.get('callsign', 'MP'))[:16]}")
+
+
+def start_mark(kind, spot, area=None):
+    global mark_draft
+    mark_draft = {"kind": kind, "start": tuple(spot), "typed": "", "area": area}
+    manager.set_focus_set(None)  # digits are the radius now, not text for a box
+
+
+def draft_shape():
+    """(points, circle or None, size text) of the shape as it is now. None: nothing to draw."""
+    position = internal_mouse_pos(pygame.mouse.get_pos())
+    end, (lat0, lon0), typed = pointer_latlon(position), mark_draft["start"], mark_draft["typed"]
+    if end is None and not typed:
+        return None
+    try:
+        if mark_draft["kind"] == "box":
+            high, wide = haversine(lat0, lon0, end[0], lon0), haversine(lat0, lon0, lat0, end[1])
+            if min(high, wide) < 0.05 or abs(end[1] - lon0) > 180:
+                return None
+            return [(lat0, lon0), (lat0, end[1]), end, (end[0], lon0)], None, f"{wide:.1f} x {high:.1f} NM"
+        if typed:
+            radius = float(typed)
+        else:
+            reach = 5 * pixel_nm(position)
+            step = next((step for step in (0.1, 0.2, 0.5, 1, 2, 5, 10) if step >= reach), 20)
+            radius = round(max(step, round(haversine(lat0, lon0, *end) / step) * step), 2)
+        middle = (lat0, lon0, radius)
+        return possub.circle(*middle), middle, f"{typed}_ NM" if typed else f"{radius:g} NM"
+    except ValueError:  # also a radius such as 0 or "."
+        return ([], None, f"{typed}_ NM") if typed else None
+
+
+def finish_mark():
+    global mark_draft
+    draft, shape = mark_draft, draft_shape()
+    if shape is None or not shape[0]:
+        return
+    points, middle, _ = shape
+    mark_draft = None
+    area = draft["area"]
+    if area is not None:
+        area["circle"], area["points"] = middle, points
+        changed_possubs()
+        return
+    mark = {"points": points}
+    if middle is not None:
+        mark["circle"] = middle
+    if add_mark(mark) is None:
+        notify("50 areas is the most there can be. Delete one first.", "warn")
+
+
+def handle_map_menu_event(event):
+    """The open menu, and the shape being sized."""
+    global map_menu, mark_draft
+    if map_menu is None and mark_draft is None:
+        return False
+    if not map_options_shown():
+        close_map_menu()
+        return False
+    if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+        close_map_menu()
+        return True
+    if mark_draft is not None:
+        if event.type == pygame.KEYDOWN and mark_draft["kind"] != "box":
+            if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                finish_mark()
+                return True
+            if event.key == pygame.K_BACKSPACE:
+                mark_draft["typed"] = mark_draft["typed"][:-1]
+                return True
+            if event.unicode and event.unicode in "0123456789." and len(mark_draft["typed"]) < 5:
+                mark_draft["typed"] += event.unicode
+                return True
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button in (1, 3):
+            if event.button == 3:
+                mark_draft = None
+                return True
+            if point_over_visible_ui(event.pos):
+                return False
+            finish_mark()
+            return True
+        return False
+    if event.type == pygame.MOUSEWHEEL:
+        map_menu = None
+    if event.type != pygame.MOUSEBUTTONDOWN or event.button not in (1, 3):
+        return False
+    position = internal_mouse_pos(event.pos)
+    for rect, action in map_menu_hits:
+        if rect.collidepoint(position):
+            if action is not None:
+                map_menu = None
+                action()
+            return True
+    map_menu = None
+    return event.button == 1  # a right click opens it again elsewhere
+
+
+def draw_map_menu(surface):
+    map_menu_hits.clear()
+    if not map_options_shown():
+        close_map_menu()
+        return
+    if mark_draft is not None:
+        draw_mark_draft(surface)
+    if map_menu is None:
+        return
+    small, mouse = cached_sys_font(TAC_FONT, 13), internal_mouse_pos(pygame.mouse.get_pos())
+    items = map_menu["items"]
+    panel = pygame.Rect(map_menu["at"], (max(small.size(label)[0] for label, _ in items) + 32, 8 + MAP_MENU_ROW_H * len(items)))
+    panel.clamp_ip(pygame.Rect(LEFT_PANEL_WIDTH, TAC_BAR_H, canvas_width - LEFT_PANEL_WIDTH, canvas_height - TAC_BAR_H - TAC_STATUS_H))
+    pygame.draw.rect(surface, TAC_PANEL, panel)
+    pygame.draw.rect(surface, TAC_LINE, panel, width=1)
+    for index, (label, action) in enumerate(items):
+        row = pygame.Rect(panel.x + 4, panel.y + 4 + index * MAP_MENU_ROW_H, panel.width - 8, MAP_MENU_ROW_H)
+        if action is not None and row.collidepoint(mouse):
+            pygame.draw.rect(surface, TAC_BAR, row)
+        if action is None and index:
+            pygame.draw.line(surface, TAC_LINE, (row.x + 4, row.y), (row.right - 5, row.y))
+        text = small.render(label, True, TAC_TEXT if action is not None else TAC_DIM)
+        surface.blit(text, (row.x + 12, row.centery - text.get_height() // 2))
+        map_menu_hits.append((row, action))
+    map_menu_hits.append((panel, None))
+
+
+def draw_mark_draft(surface):
+    shape = draft_shape()
+    if shape is None:
+        return
+    area = pygame.Rect(LEFT_PANEL_WIDTH, TAC_BAR_H, canvas_width - LEFT_PANEL_WIDTH, canvas_height - TAC_BAR_H - TAC_STATUS_H)
+    corners = [world_to_right_display_pos(latlong_to_pix(*point)) for point in shape[0]]
+    for start, end in zip(corners, corners[1:] + corners[:1]):
+        line = start is not None and end is not None and area.clipline(start + (LEFT_PANEL_WIDTH, 0), end + (LEFT_PANEL_WIDTH, 0))
+        if line:
+            pygame.draw.line(surface, POSSUB_YELLOW, *line, 2)
+    text = cached_sys_font(TAC_FONT, 14, True).render(shape[2], True, POSSUB_YELLOW)
+    box = text.get_rect(midleft=internal_mouse_pos(pygame.mouse.get_pos()) + pygame.Vector2(18, 0)).inflate(8, 4).clamp(area)
+    pygame.draw.rect(surface, TAC_PANEL, box)
+    surface.blit(text, text.get_rect(center=box.center))
+
+
 # --- Depth lines (NOAA ETOPO1, around the UK) ---
 DEPTH_FILE = os.path.join("assets", "uk_depth_contours.json")
 DEPTH_LINE = (30, 54, 96)
@@ -20903,11 +21360,11 @@ depth_line_list = load_depth_lines()
 
 
 def draw_depth_labels(surface, spots, keep_out=None, colour=DEPTH_TEXT, plain=True):
-    """Depth in metres on each line, left out where it would overlap another."""
+    """The depth on each line, left out where it would overlap another."""
     label_font = cached_sys_font(TAC_FONT, 11)
     placed = []
     for depth, (x, y) in spots:
-        text = label_font.render(f"{depth}", True, colour)
+        text = label_font.render(depth_text(depth), True, colour)
         rect = text.get_rect(center=(int(x), int(y))).inflate(4, 0)
         if rect.collidelist(placed) >= 0 or (keep_out is not None and not keep_out(rect)):
             continue
@@ -21046,7 +21503,7 @@ def draw_map_background(surface):
     if map_chart is None:
         surface.fill(TAC_SEA)
         return
-    key = (surface.get_size(), zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, sea_shading_visible, possub_visible, possub_revision, multiplayer_role)
+    key = (surface.get_size(), zoom, map_centre_x, map_centre_y, danger_areas_visible, danger_area_names_visible, depth_lines_visible, depth_labels_visible, sea_shading_visible, possub_visible, possub_revision, multiplayer_role, depth_unit)
     if map_cache["key"] != key:
         if map_cache["surface"] is None or map_cache["surface"].get_size() != surface.get_size():
             map_cache["surface"] = pygame.Surface(surface.get_size()).convert()
@@ -21244,8 +21701,13 @@ def set_dipper_mode(mode):
 def set_ordered_depth(value_ft):
     """Same as typing it in the launch bar."""
     global depth
-    depth = max(BUOY_MIN_DEPTH_FT, min(BUOY_MAX_DEPTH_FT, int(value_ft)))
-    depth_entry.set_text(str(depth))
+    depth = max(BUOY_MIN_DEPTH_FT, min(BUOY_MAX_DEPTH_FT, round(value_ft)))
+    show_buoy_depth()
+
+
+def step_ordered_depth(step):
+    """Up or down by a round number in the player's unit."""
+    set_ordered_depth(depth_typed(round(depth_shown(depth * FOOT_M)) + step) / FOOT_M)
 
 
 def toggle_dipper_listen():
@@ -21344,7 +21806,7 @@ def draw_dipper_page(surface):
     surface.blit(title, (24, 50))
     if dipper is not None:
         state = "RAISING TO STOW" if dipper.recovering else dipper.winch or ("LISTENING" if passive else "PINGING")
-        text = f"{dipper.sonar_name}  CH {dipper.channel}  {dipper.depth:.0f} FT  {state}"
+        text = f"{dipper.sonar_name}  CH {dipper.channel}  {depth_text(dipper.depth * FOOT_M).upper()}  {state}"
         colour = TAC_AMBER if dipper.winch or dipper.recovering else TAC_GREEN
     elif selection is not None:
         text, colour = f"{DIPPER_SONARS[selection][0]}  ABOARD", TAC_DIM
@@ -21365,13 +21827,14 @@ def draw_dipper_page(surface):
         label = "LOWER" if dipper is None or dipper.recovering else "RAISE"
         x = button(x + 14, 84, 84, label, lambda: toggle_dipping_sonar(selection or next(iter(DIPPER_SONARS))))
     x += 14
-    for step in (-50, -10):
-        x = button(x, 84, 46, str(step), lambda d=step: set_ordered_depth(depth + d))
-    ordered = mono.render(f"{depth} FT", True, TAC_TEXT)
+    small, large = (10, 50) if depth_unit == "ft" else (5, 20)
+    for step in (-large, -small):
+        x = button(x, 84, 46, str(step), lambda d=step: step_ordered_depth(d))
+    ordered = mono.render(depth_text(depth * FOOT_M).upper(), True, TAC_TEXT)
     surface.blit(ordered, ordered.get_rect(center=(x + 34, 99)))
     x += 74
-    for step in (10, 50):
-        x = button(x, 84, 46, f"+{step}", lambda d=step: set_ordered_depth(depth + d))
+    for step in (small, large):
+        x = button(x, 84, 46, f"+{step}", lambda d=step: step_ordered_depth(d))
     listening = listening_spectrogram_slot is dipper_listener
     button(x + 14, 84, 104, "LISTEN ON" if listening else "LISTEN OFF", toggle_dipper_listen, TAC_GREEN if listening else None)
 
@@ -21393,6 +21856,8 @@ def draw_dipper_page(surface):
         text = "" if pointed is None else f"{pointed:.1f} HZ   {(plot.bottom - position.y) * DIPPER_ROW_SECONDS:.0f} S AGO"
         if dipper_marker_hz is not None:
             text += f"   MARK {dipper_marker_hz:.1f} HZ"
+            if pointed is not None:
+                text += "   " + doppler_text(dipper_marker_hz, pointed).upper()
     else:
         text = "" if pointed is None else f"{pointed:.2f} NM"
     surface.blit(label_font.render(text, True, TAC_DIM), (x + 8 if passive else x, 130))
@@ -21540,7 +22005,7 @@ def surtass_ready(array, now):
     array["place"] = (float(ship.contact_lat), float(ship.contact_long))
     sea = sea_depth_at(*array["place"])
     if sea is not None and sea < SURTASS_LEAST_SEA_M:
-        array["state"] = f"TOO SHALLOW, {sea:.0f} M"
+        array["state"] = f"TOO SHALLOW, {depth_text(sea).upper()}"
     elif speed > SURTASS_DEAF_KT:
         array["state"] = f"TOO FAST, {speed:.0f} KT"
     elif speed < 1.0:
@@ -21804,6 +22269,7 @@ XPLANE_WEATHER_DREFS = (
 )
 SEA_RADAR_RANGES = (0.5, 2, 5, 10, 20, 30, 60, 100, 150, 200)
 SEA_RADAR_FITTED = {"EH10": "BLUE KESTREL", "EH10ASAC": "CROWSNEST", "SK HAS5": "SEARCHWATER", "SK HAS6": "SEARCHWATER"}  # the rest get the P-8's
+SEA_RADAR_BLIND = {"SK HAS5": 20.0, "SK HAS6": 20.0}  # degrees each side of the nose that the aircraft itself hides
 SEA_RADAR_FPS = 15
 SEA_RADAR_SPOT_CELLS = (0.5, 1.0, 2.0, 4.0)
 IR_SEND_SECONDS = 0.1
@@ -21819,6 +22285,8 @@ sea_radar_turbines = {}
 sea_radar_job = None  # the scan being worked out
 sea_radar_scan = None  # {"power", "range", "place", "bright"}
 sea_radar_shown = np.zeros((sea_radar.AZIMUTHS, sea_radar.RANGES), np.uint8)
+sea_radar_from = np.zeros((sea_radar.AZIMUTHS, 2))  # where we were when each bearing was looked at
+sea_radar_cell = 1.0  # the close look the player chose, in metres
 sea_radar_shown_range = None
 sea_radar_sweep = 0.0
 sea_radar_ticked = 0.0
@@ -22049,6 +22517,12 @@ def run_sea_radar_spot(job):
     job["done"] = True
 
 
+def sea_radar_blind(bearing_deg):
+    """Is this true bearing in the part the aircraft hides?"""
+    half = SEA_RADAR_BLIND.get(dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE), 0.0)
+    return half > 0 and np.abs((bearing_deg - float(hdg or 0) + 180.0) % 360.0 - 180.0) <= half
+
+
 def sea_radar_range_m():
     return sea_radar_nm * 1852.0
 
@@ -22111,16 +22585,25 @@ def update_sea_radar():
             sea_radar_scan["bright"] = (sea_radar.to_brightness(sea_radar_scan["power"], *look) * 255).astype(np.uint8)
             if "look" in sea_radar_scan:
                 sea_radar_shown[:] = sea_radar_scan["bright"]  # show a change of gain at once
+                sea_radar_from[:] = sea_radar_scan["place"]
             sea_radar_scan["look"] = look
         first, count = int(before / 360 * sea_radar.AZIMUTHS), int(turn / 360 * sea_radar.AZIMUTHS) + 2
         rows = np.arange(first, first + count) % sea_radar.AZIMUTHS
         sea_radar_shown[rows] = sea_radar_scan["bright"][rows]
+        sea_radar_from[rows] = sea_radar_scan["place"]
+    blind = sea_radar_blind((np.arange(sea_radar.AZIMUTHS) + 0.5) * 360 / sea_radar.AZIMUTHS)
+    if blind is not False:
+        sea_radar_shown[blind] = 0  # what turns out of it stays empty until the next sweep
     update_sea_radar_spot(now)
 
 
 def update_sea_radar_spot(now):
     spot = sea_radar_spot
     if spot is None:
+        return
+    spot["masked"] = bool(sea_radar_blind(haversine_bearing(float(lat), float(long), spot["lat"], spot["lon"])))
+    if spot["masked"]:
+        spot.update(power=None, size=None, picture=None, below=False, job=None, next=0.0)
         return
     job = spot["job"]
     if job and job.get("done"):
@@ -22151,10 +22634,10 @@ def open_sea_radar():
         open_hf_tab("SEA RADAR")
 
 
-def set_sea_radar_spot(place):
+def set_sea_radar_spot(place, cell=None):
     global sea_radar_spot
-    cell = sea_radar_spot["cell"] if sea_radar_spot else 1.0
-    sea_radar_spot = {"lat": place[0], "lon": place[1], "cell": cell, "power": None, "size": None, "job": None, "next": 0.0, "bearing": 0.0, "picture": None, "below": False}
+    cell = cell or sea_radar_cell
+    sea_radar_spot = {"lat": place[0], "lon": place[1], "cell": cell, "power": None, "size": None, "job": None, "next": 0.0, "bearing": 0.0, "picture": None, "below": False, "masked": False}
 
 
 def close_sea_radar_spot():
@@ -22163,8 +22646,10 @@ def close_sea_radar_spot():
 
 
 def step_sea_radar_spot(way):
+    global sea_radar_cell
     index = SEA_RADAR_SPOT_CELLS.index(sea_radar_spot["cell"]) + way
     sea_radar_spot.update(cell=SEA_RADAR_SPOT_CELLS[max(0, min(len(SEA_RADAR_SPOT_CELLS) - 1, index))], next=0.0)
+    sea_radar_cell = sea_radar_spot["cell"]
 
 
 def sea_radar_point(position):
@@ -22179,10 +22664,39 @@ def sea_radar_point(position):
     return destination_from_bearing(float(lat), float(long), bearing % 360, math.hypot(x, y) / radius * sea_radar_range_m() / 1852)
 
 
+def sea_radar_aim(position):
+    """(place, cell) of the close look a click here gives: at the echo beside the pointer if there is one."""
+    place = sea_radar_point(position)
+    if place is None or sea_radar_blind(haversine_bearing(float(lat), float(long), *place)):
+        return None
+    centre, radius = sea_radar_layout["centre"], sea_radar_layout["radius"]
+    x, y = position[0] - centre[0], position[1] - centre[1]
+    echo = sea_radar.find_echo(sea_radar_shown, (math.degrees(math.atan2(x, -y)) + sea_radar_layout["up"]) % 360, math.hypot(x, y) / radius, radius)
+    if echo is None:
+        return place, sea_radar_cell
+    bearing, away_m = echo[0], echo[1] * sea_radar_range_m()
+    own = sea_radar_from[int(bearing / 360 * sea_radar.AZIMUTHS) % sea_radar.AZIMUTHS]
+    # Far out the sweep is coarse: open wide enough that the ship is in the picture.
+    doubt = sea_radar_range_m() / sea_radar.RANGES + away_m * math.radians(0.3)
+    cell = next((cell for cell in SEA_RADAR_SPOT_CELLS if cell >= sea_radar_cell and sea_radar.SPOT_SIZE * cell / 2 >= 1.3 * doubt), SEA_RADAR_SPOT_CELLS[-1])
+    return destination_from_bearing(*own, bearing, away_m / 1852), cell
+
+
 def click_sea_radar():
-    place = sea_radar_point(internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0))
-    if place:
-        set_sea_radar_spot(place)
+    aim = sea_radar_aim(internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0))
+    if aim:
+        set_sea_radar_spot(*aim)
+
+
+def draw_close_look_box(surface, x, y, side, bearing_up_deg, colour):
+    """The sea the close look covers, at its true size, with four ticks to find it by when that is tiny."""
+    a = math.radians(bearing_up_deg)
+    across, beyond = pygame.Vector2(math.cos(a), math.sin(a)), pygame.Vector2(math.sin(a), -math.cos(a))
+    half, middle = max(1.5, side / 2), pygame.Vector2(x, y)
+    pygame.draw.polygon(surface, colour, [middle + across * i * half + beyond * j * half for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))], 1)
+    if side < 24:
+        for way in (across, -across, beyond, -beyond):
+            pygame.draw.line(surface, colour, middle + way * (half + 4), middle + way * (half + 11))
 
 
 def draw_sea_radar_disc(surface, centre, radius, up):
@@ -22248,6 +22762,12 @@ def draw_sea_radar_page(surface):
     up = float(hdg or 0) if radar_orientation == "TRACK" else 0.0
     sea_radar_layout.update(centre=centre, radius=radius, up=up)
     draw_sea_radar_disc(surface, centre, radius, up)
+    half = SEA_RADAR_BLIND.get(dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE))
+    if half:
+        nose = float(hdg or 0) - up
+        edge = [(centre[0] + math.sin(math.radians(nose + turn)) * radius, centre[1] - math.cos(math.radians(nose + turn)) * radius) for turn in np.linspace(-half, half, 21)]
+        pygame.draw.polygon(surface, TAC_BG, [centre, *edge])
+        pygame.draw.lines(surface, TAC_LINE, True, [centre, *edge])
     for ring in (0.25, 0.5, 0.75, 1.0):
         pygame.draw.circle(surface, (44, 74, 58), centre, int(radius * ring), 1)
         surface.blit(small.render(f"{sea_radar_nm * ring:g}", True, (110, 160, 126)), (centre[0] + 4, centre[1] - int(radius * ring) + 2))
@@ -22260,22 +22780,26 @@ def draw_sea_radar_page(surface):
     a = math.radians(float(hdg or 0) - up)
     pygame.draw.line(surface, TAC_BLUE, centre, (centre[0] + math.sin(a) * 26, centre[1] - math.cos(a) * 26), 2)
 
-    def mark_place(place, colour, box):
+    def mark_place(place, colour, cell=None):
         away = haversine(float(lat), float(long), *place) * 1852 / sea_radar_range_m() * radius
         a = math.radians(haversine_bearing(float(lat), float(long), *place) - up)
         if away <= radius:
             x, y = centre[0] + math.sin(a) * away, centre[1] - math.cos(a) * away
-            if box:
-                pygame.draw.rect(surface, colour, (x - 11, y - 11, 22, 22), 1)
+            if cell:
+                side = sea_radar.SPOT_SIZE * cell / sea_radar_range_m() * radius
+                draw_close_look_box(surface, x, y, side, math.degrees(a), colour)
             else:
                 pygame.draw.line(surface, colour, (x - 9, y), (x + 9, y))
                 pygame.draw.line(surface, colour, (x, y - 9), (x, y + 9))
     if spot:
-        mark_place((spot["lat"], spot["lon"]), TAC_AMBER, True)
+        mark_place((spot["lat"], spot["lon"]), TAC_AMBER, spot["cell"])
     if ir_look:
-        mark_place(ir_look, TAC_RED, False)
+        mark_place(ir_look, TAC_RED)
     cursor = internal_mouse_pos(pygame.mouse.get_pos()) - pygame.Vector2(LEFT_PANEL_WIDTH, 0)
     under = sea_radar_point(cursor)
+    aim = sea_radar_aim(cursor) if under else None
+    if aim:
+        mark_place(aim[0], TAC_TEXT, aim[1])
     text = ""
     if under:
         text = f"BRG {haversine_bearing(float(lat), float(long), *under) % 360:03.0f}   RNG {haversine(float(lat), float(long), *under):.1f} NM"
@@ -22301,7 +22825,7 @@ def draw_sea_radar_spot(surface, panel):
     if spot["picture"] is not None:
         surface.blit(spot["picture"], box)
     else:
-        text = "BELOW THE HORIZON" if spot["below"] else "LOOKING"
+        text = "MASKED" if spot["masked"] else "BELOW THE HORIZON" if spot["below"] else "LOOKING"
         surface.blit(mono.render(text, True, TAC_AMBER), (box.x + 20, box.centery))
     pygame.draw.rect(surface, TAC_LINE, box, 1)
     x, y = box.right + 20, panel.y + 12
@@ -22420,6 +22944,9 @@ def update_ir_camera():
 
 
 load_iuss(config.get("iuss") if isinstance(config, dict) else None)
+set_depth_unit(config.get("depth_unit") if isinstance(config, dict) else None, save=False)
+set_auto_waterfall(config.get("auto_waterfall") is True if isinstance(config, dict) else False, save=False)
+set_drop_key(config.get("drop_key") if isinstance(config, dict) else None, save=False)
 
 # --- MAD: the magnetic anomaly detector (mad.py, docs/mad.md) ---
 # Looks like a Nimrod's: a grey panel, and a pen recorder on moving paper.
@@ -22434,7 +22961,9 @@ MAD_PAPER, MAD_PAPER_LINE, MAD_PAPER_BOLD = (233, 226, 203), (205, 206, 178), (1
 MAD_INK, MAD_RED_INK, MAD_PENCIL = (26, 34, 92), (186, 36, 34), (104, 100, 92)
 MAD_MARK_COLOUR, MAD_CHEAT_COLOUR = (255, 150, 70), (255, 92, 232)
 mad_set = mad.Detector()
-mad_power = mad_auto = mad_tone = True
+mad_power = False
+mad_auto = mad_tone = True
+MAD_AIRCRAFT = ("P3", "SH60", "NH90", "SK HAS5", "SK HAS6")
 mad_scale = 1
 mad_paper = 0
 mad_marks = []  # dicts: lat, lon, time, gamma, number, cheat
@@ -22455,7 +22984,7 @@ mad_tone_sound = make_alert_sound(hf_audio.alert_tone(ALERT_RATE, ((1000, 0.5),)
 
 
 def mad_fitted():
-    return not player_is_ship_or_sub()
+    return not player_is_ship_or_sub() and dropdown_value(MULTIPLAYER_AIRCRAFT_TYPE) in MAD_AIRCRAFT
 
 
 def mad_cheating():
@@ -22620,7 +23149,7 @@ def draw_mad_marks(surface, to_screen, pixels_per_nm, inside=lambda point: True)
             continue
         for a, b in (((-6, -6), (6, 6)), ((-6, 6), (6, -6))):
             pygame.draw.line(surface, MAD_CHEAT_COLOUR, (x + a[0], y + a[1]), (x + b[0], y + b[1]), 2)
-        surface.blit(small.render(f"{thing['name'].upper()} {thing['depth']:.0f} M", True, MAD_CHEAT_COLOUR), (x + 10, y + 8))
+        surface.blit(small.render(f"{thing['name'].upper()} {depth_text(thing['depth']).upper()}", True, MAD_CHEAT_COLOUR), (x + 10, y + 8))
         reach = mad.reach_m(thing["tonnes"] * mad_cheat_boost, height + thing["depth"]) / 1852 * pixels_per_nm(thing["lat"], thing["lon"])
         if 4 < reach < 4000:
             for start in range(0, 360, 6):
@@ -22849,7 +23378,7 @@ def draw_mad_cheats(surface, area):
     for index, (away, thing, slant, gamma, reach) in enumerate(rows[:4]):
         cells = (
             thing["name"].upper()[:18] + (" SHIP" if thing["ship"] and thing["name"].upper() != "SHIP" else ""), f"{away:.0f} M" if away < 9999 else f"{away / 1852:.1f} NM",
-            f"{haversine_bearing(*own, thing['lat'], thing['lon']) % 360:03.0f}", f"{thing['depth']:.0f} M", f"{slant:.0f} M" if slant < 9999 else "-",
+            f"{haversine_bearing(*own, thing['lat'], thing['lon']) % 360:03.0f}", depth_text(thing['depth']).upper(), f"{slant:.0f} M" if slant < 9999 else "-",
             f"{gamma:+.2f}", f"{reach:.0f} M" if reach else "TOO DEEP",
         )
         for text, (_, column) in zip(cells, columns):
@@ -22861,7 +23390,7 @@ def draw_mad_page(surface):
     surface.fill(TAC_BG)
     width, height = surface.get_size()
     mono = cached_sys_font(TAC_FONT, 15)
-    problem = "NOT FITTED TO SHIPS OR SUBMARINES." if not mad_fitted() else "NO POSITION FROM THE SIMULATOR." if lat is None or aircraft_height_ft() is None else ""
+    problem = "NOT FITTED." if not mad_fitted() else "NO POSITION FROM THE SIMULATOR." if lat is None or aircraft_height_ft() is None else ""
     if problem:
         surface.blit(mono.render(problem, True, TAC_AMBER), (24, 60))
         return
@@ -22902,6 +23431,7 @@ def layout_game_bars():
         set_registered_ui_base_rect(button, pygame.Rect((x, 5), (width, TAC_BAR_H - 10)))
     for element, base in settings_base_rects:
         set_registered_ui_base_rect(element, base.move(canvas_width - INTERNAL_WIDTH, 0))
+    set_registered_ui_base_rect(search_pattern_panel, search_pattern_base_rect.move(canvas_width - INTERNAL_WIDTH, 0))
     for button, sync in (
         (bearing_lines_button, sync_bearing_lines_button_style), (ship_inject_button, sync_ship_inject_button_style)
     ):
@@ -22970,9 +23500,9 @@ def draw_game_bars(surface):
         if player_is_ship_or_sub():
             parts.append(f"SPD {ownship_current_speed:.1f}KT")
         if player_is_submarine():
-            text = f"DEPTH {ownship_current_depth:.0f}"
+            text = f"DEPTH {depth_text(ownship_current_depth).upper()}"
             if ownship_depth_limit is not None and ownship_commanded_depth > ownship_depth_limit:
-                text += f" (SEABED: MAX {ownship_depth_limit:.0f})"
+                text += f" (SEABED: MAX {depth_text(ownship_depth_limit).upper()})"
             parts.append(text)
         if not player_is_ship_or_sub():
             parts.append(f"ALT {float(alt or 0):.0f}")
@@ -22985,7 +23515,7 @@ def draw_game_bars(surface):
             text = f"CUR {cur_lat:.3f} {cur_lon:.3f}"
             water = sea_depth_at(cur_lat, cur_lon)
             if water:
-                text += f"  SEA {water:.0f}M"
+                text += f"  SEA {depth_text(water).upper()}"
             if lat is not None and long is not None:
                 text += (
                     f"  BRG {haversine_bearing(float(lat), float(long), cur_lat, cur_lon) % 360:03.0f}"
@@ -23570,6 +24100,8 @@ while running:
             continue
         elif sim_object_track is not None and handle_sim_object_event(event):
             continue
+        elif not in_menu and handle_map_menu_event(event):
+            continue
         elif not in_menu and display_mode in ("MAP", "RADAR") and handle_map_options_event(event):
             continue
         elif not in_menu and display_mode in HF_MODES and handle_hf_tab_event(event):
@@ -23602,7 +24134,7 @@ while running:
                     model_browser_selection_index = max(0, model_browser_selection_index - 1)
                     refresh_model_browser_results(reset_selection=False)
             typing = any(isinstance(element, (pygame_gui.elements.UITextEntryLine, pygame_gui.elements.UITextEntryBox)) for element in (manager.focused_set or ()))
-            if event.key == pygame.K_c and not typing and display_mode not in HF_MODES and not point_over_visible_ui(pygame.mouse.get_pos()):
+            if event.key == pygame.K_c and not typing and not drop_key_asking and display_mode not in HF_MODES and not point_over_visible_ui(pygame.mouse.get_pos()):
                 copy_latlon_at_screen_pos(pygame.mouse.get_pos())
 
 
@@ -23615,7 +24147,7 @@ while running:
             handled_search_pattern_chord = False
             if event.button == 1 and not in_menu:
                 for slot in spectrogram_slot_array:
-                    if slot.handle_narrowband_drag_start(event.pos):
+                    if slot.handle_narrowband_drag_start(event.pos) or slot.handle_marker_press(event.pos):
                         handled_search_pattern_chord = True
                         break
             if event.button == 3:
@@ -23683,6 +24215,7 @@ while running:
                     mouse_down = False
                 elif internal_mouse_pos((org_mouse_x, org_mouse_y)).x > LEFT_PANEL_WIDTH:
                     mouse_down = True
+                    map_menu_press = None if in_menu or point_over_visible_ui(event.pos) else event.pos
                     map_pos_x = map_centre_x
                     map_pos_y = map_centre_y
 
@@ -23697,6 +24230,7 @@ while running:
         if event.type == pygame.MOUSEBUTTONUP:
             if event.button == 1:
                 for slot in spectrogram_slot_array:
+                    slot.handle_marker_release()
                     if slot.handle_narrowband_drag_end(event.pos):
                         measure_dragging = False
                         measure_drag_start_world = None
@@ -23711,6 +24245,10 @@ while running:
                 measure_drag_start_world = None
                 measure_drag_current_world = None
             if event.button == 3:
+                if mouse_down and map_menu_press is not None and map_options_shown() and pygame.Vector2(event.pos).distance_to(map_menu_press) <= 4:
+                    map_centre_x, map_centre_y = map_pos_x, map_pos_y  # a click, not a drag
+                    open_map_menu(map_menu_press)
+                map_menu_press = None
                 mouse_down = False
 
 
@@ -23720,6 +24258,7 @@ while running:
         if event.type == pygame.MOUSEMOTION:
             for slot in spectrogram_slot_array:
                 slot.handle_narrowband_drag_motion(event.pos)
+                slot.handle_marker_motion(event.pos)
 
         if event.type == pygame.MOUSEMOTION and measure_dragging:
             current_world = snapped_right_display_pos_to_world(internal_mouse_pos(event.pos))
@@ -23796,12 +24335,12 @@ while running:
                     text = row.sub_depth_textbox.get_text()
 
                     if text == "":
-                        row.sub_depth_label.set_text("Depth (M)")  # neutral
-                    elif float(text) <= 10000:
-                        row.depth_entered = float(text)
-                        row.sub_depth_label.set_text('<font color="#99C979">Depth (M)</font>')
+                        row.sub_depth_label.set_text(f"Depth ({depth_unit})")  # neutral
+                    elif depth_typed(text) <= 10000:
+                        row.depth_entered = depth_typed(text, row.depth_entered)
+                        row.sub_depth_label.set_text(f'<font color="#99C979">Depth ({depth_unit})</font>')
                     else:
-                        row.sub_depth_label.set_text('<font color="#b13b3b">Depth (M)</font>')
+                        row.sub_depth_label.set_text(f'<font color="#b13b3b">Depth ({depth_unit})</font>')
 
 
                 if event.ui_element == row.sub_bearing_textbox:
@@ -23823,7 +24362,7 @@ while running:
         if event.type in (pygame_gui.UI_TEXT_ENTRY_CHANGED, pygame_gui.UI_TEXT_ENTRY_FINISHED) and event.ui_element == depth_entry:
             depth = read_buoy_depth(depth_entry.get_text(), depth)
             if event.type == pygame_gui.UI_TEXT_ENTRY_FINISHED:
-                depth_entry.set_text(str(depth))
+                show_buoy_depth()
 
         if hasattr(pygame_gui, "UI_TEXT_ENTRY_CHANGED") and event.type == pygame_gui.UI_TEXT_ENTRY_CHANGED:
             if event.ui_element in (nav_heading_entry, nav_speed_entry, nav_depth_entry):
@@ -23904,15 +24443,15 @@ while running:
                     except:
                         row.sub_speed_textbox.set_text("")
 
-                # DEPTH (m)
+                # DEPTH
                 if event.ui_element == row.sub_depth_textbox:
                     text = row.sub_depth_textbox.get_text()
 
                     try:
-                        value = float(text)
+                        value = depth_typed(text, row.depth_entered)
                         if 0 <= value <= 10000:
                             row.depth_entered = value
-                            row.sub_depth_textbox.set_text(f"{int(value)}")
+                            row.sub_depth_textbox.set_text(f"{depth_shown(value):.0f}")
                         else:
                             row.sub_depth_textbox.set_text("")
                     except:
@@ -24082,6 +24621,14 @@ while running:
                 if event.ui_element == token_button:
                     token_entries[token_name].set_text("")
                     store_token(token_name, "")
+            if event.ui_element == drop_key_button:
+                ask_drop_key()
+            if event.ui_element == auto_waterfall_button:
+                set_auto_waterfall(not auto_waterfall)
+            if event.ui_element == drop_key_clear_button:
+                set_drop_key(None)
+            if event.ui_element in (settings_depth_button, menu_depth_button):
+                set_depth_unit("m" if depth_unit == "ft" else "ft")
             if event.ui_element in (settings_injector_button, menu_injector_button):
                 run_ship_injector()
                 break
@@ -24216,6 +24763,9 @@ while running:
                 saved_config = {
                     "description": "vASW config",
                     "xplane": xplane,
+                    "depth_unit": depth_unit,
+                    "drop_key": drop_key,
+                    "auto_waterfall": auto_waterfall,
                     "submarines": [],
                     "possubs": possub_areas,
                     "iuss": iuss_config()
@@ -24322,6 +24872,7 @@ while running:
                 changed_possubs()
                 clear_website_subs()
                 contacts.clear()  # clear old contacts
+                active_memory.clear()
                 parked_local_ships.clear()
 
                 # Clear old rows if you want a fresh start
@@ -24460,7 +25011,8 @@ while running:
                     new_row.shadow_distance_nm_entered = shadow_distance_nm
                     new_row.sub_speed_textbox.set_text(str(int(sub_conf["speed"])))
                     new_row.sub_bearing_textbox.set_text(str(int(sub_conf["bearing"])))
-                    new_row.sub_depth_textbox.set_text(str(int(sub_conf["depth"])))
+                    new_row.depth_entered = float(sub_conf["depth"])
+                    new_row.sub_depth_textbox.set_text(f"{depth_shown(new_row.depth_entered):.0f}")
                     new_row.route_textbox.set_text(route_text_from_saved_config(sub_conf))
                     new_row.update_from_textboxes()
                     new_row.defined_contact_track = getattr(submarine, "track_number", None)
@@ -25010,6 +25562,7 @@ while running:
                         (render_x, render_y),
                         map_layer.zoom
                     )
+                contact.active_ping_id = (int(active_sono.channel), round(active_sono.sweep_start_time, 1))
                 contact.active_detected_until = max(getattr(contact, "active_detected_until", 0.0), time.time() + getattr(active_sono, "echo_hold_s", 1.0))
                 
 
@@ -25108,7 +25661,11 @@ while running:
                 (render_x, render_y),
                 map_layer.zoom
             )
+    update_active_memory()
     if display_mode == "MAP":
+        draw_remembered_contacts(
+            map_overlay_surface, lambda a, o: map_layer.translate_point(latlong_to_pix(a, o)), size=int(24 * map_overlay_symbol_scale(map_layer.zoom))
+        )
         draw_visible_contacts_on_map(map_overlay_surface)
         draw_mad_marks_map(map_overlay_surface)
     current_time_sec = time.time()
@@ -25133,6 +25690,8 @@ while running:
     update_iuss()
     update_sea_weather()
     update_sea_radar()
+    update_drop_key()
+    show_dropped_buoys()
     update_mad()
     update_ir_camera()
     update_spectrogram_listener()
@@ -25195,10 +25754,12 @@ while running:
     # has been composed.
     manager.draw_ui(internal_surface)
     draw_buoy_avail_light(internal_surface)
+    draw_buoy_full_name(internal_surface)
     draw_model_browser_overlay(internal_surface)
     draw_sim_object_picker(internal_surface)
     draw_notifications(internal_surface)
     draw_map_options(internal_surface)
+    draw_map_menu(internal_surface)
 
     # In game the canvas fills the window; the menu may be letterboxed.
     view = display_viewport_rect.clip(screen.get_rect())

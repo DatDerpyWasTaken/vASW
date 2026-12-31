@@ -94,6 +94,42 @@
       "text_horiz_alignment": "left"
     }
   },
+  "@side_label": {
+    "colours": {
+      "normal_text": "#9aa4ae"
+    },
+    "font": {
+      "name": "tac_mono",
+      "size": "13"
+    },
+    "misc": {
+      "text_horiz_alignment": "left"
+    }
+  },
+  "@side_head": {
+    "colours": {
+      "normal_text": "#5c96dc"
+    },
+    "font": {
+      "name": "tac_mono",
+      "size": "12"
+    },
+    "misc": {
+      "text_horiz_alignment": "left"
+    }
+  },
+  "@side_title": {
+    "colours": {
+      "normal_text": "#e2e7ec"
+    },
+    "font": {
+      "name": "tac_mono",
+      "size": "15"
+    },
+    "misc": {
+      "text_horiz_alignment": "left"
+    }
+  },
   "#mp_status": {
     "colours": {
       "normal_text": "#D8DEE9"

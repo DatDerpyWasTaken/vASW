@@ -25,6 +25,7 @@ MAX_WORDS = 8
 # which only works slowly and not too deep.
 SHALLOW_M = 30.0
 WIRE_DEPTH_M = 300.0
+FOOT_M = 0.3048
 WIRE_SPEED_KT = 15.0
 
 BASES = {
@@ -37,7 +38,7 @@ BASES = {
 
 def _whole(value, low, high, name):
     text = str(value).strip()
-    if not re.fullmatch(r"\d{1,3}", text) or not low <= int(text) <= high:
+    if not re.fullmatch(r"\d{1,4}", text) or not low <= int(text) <= high:
         raise ValueError(f"{name}: enter a whole number from {low} to {high}.")
     return int(text)
 
@@ -66,9 +67,22 @@ WORDS = {
 MENU = [f"{word} - {entry[0]}" for word, entry in WORDS.items()]
 
 
-def word_line(choice, value=""):
-    """The message line for one menu choice. Raises ValueError with a reason."""
-    return WORDS[choice[:3]][2](value)
+def value_hint(choice, feet=False):
+    word = choice[:3]
+    if feet and word in ("DEC", "ASC"):
+        return f"Depth in feet, or empty for {'330 deeper' if word == 'DEC' else '160 shallower'}"
+    return WORDS[word][1]
+
+
+def word_line(choice, value="", feet=False):
+    """The message line for one menu choice. Raises ValueError with a reason.
+
+    feet: the depth was typed in feet. The message itself is always in metres.
+    """
+    word = choice[:3]
+    if feet and word in ("DEC", "ASC") and str(value).strip():
+        value = round(_whole(value, 0, int(600 / FOOT_M), word) * FOOT_M)
+    return WORDS[word][2](value)
 
 
 def clean_name(text):
